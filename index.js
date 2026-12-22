@@ -55,18 +55,34 @@ async function fetchImage(url) {
   return { buffer, name };
 }
 
-async function broadcastDmAll(client, { guildId, requesterId, text, imageUrl }) {
+async function getGuildMembers(guild) {
+  if (guild.members.cache.size >= guild.memberCount) return guild.members.cache;
+  try {
+    return await guild.members.fetch();
+  } catch (err) {
+    console.error(`[members] fetch failed for ${guild.id} (${guild.name}):`, err?.message || err);
+    return guild.members.cache.size ? guild.members.cache : null;
+  }
+}
+
+async function broadcastDmAll(client, { guildId, requesterId, text, imageUrl, recipientIds }) {
   const guild = client.guilds.cache.get(guildId);
   if (!guild) return { sent: 0, failed: 0, error: 'guild not found anymore.' };
 
-  const members = await guild.members.fetch().catch(() => null);
-  if (!members) return { sent: 0, failed: 0, error: 'could not fetch members. enable the Server Members Intent in the developer portal.' };
-
   const image = imageUrl ? await fetchImage(imageUrl) : null;
+
+  let ids = recipientIds;
+  if (!ids || !ids.length) {
+    const members = await getGuildMembers(guild);
+    if (!members) return { sent: 0, failed: 0, error: 'could not fetch members. enable the Server Members Intent in the developer portal.' };
+    ids = [...members.values()].filter((m) => !m.user.bot && m.id !== requesterId).map((m) => m.id);
+  }
 
   let sent = 0;
   let failed = 0;
-  for (const member of members.values()) {
+  for (const id of ids) {
+    const member = guild.members.cache.get(id) ?? await guild.members.fetch(id).catch(() => null);
+    if (!member) { failed++; continue; }
     if (member.user.bot || member.id === requesterId) continue;
     const payload = {};
     if (text) payload.content = text.slice(0, 2000);
@@ -704,7 +720,7 @@ async function handleMessage(client, message) {
       }
 
       const key = herKey(message.client, message.author.id);
-      const members = await message.guild.members.fetch().catch(() => null);
+      const members = await getGuildMembers(message.guild);
       const recipients = members ? [...members.values()].filter((m) => !m.user.bot && m.id !== message.author.id) : null;
       pendingDmAll.set(key, {
         guildId: message.guild.id,
@@ -714,6 +730,7 @@ async function handleMessage(client, message) {
         imageUrl: '',
         recipientCount: recipients ? recipients.length : null,
         recipientSample: recipients ? recipients.slice(0, 8).map((m) => m.user.username) : [],
+        recipientIds: recipients ? recipients.map((m) => m.id) : [],
       });
       setTimeout(() => pendingDmAll.delete(key), 15 * 60 * 1000).unref?.();
 
