@@ -96,7 +96,7 @@ async function getGuildMembers(guild) {
   }
 }
 
-async function broadcastDmAll(client, { guildId, requesterId, text, imageUrl, recipientIds }) {
+async function broadcastDmAll(client, { guildId, requesterId, text, imageUrl, recipientIds }, onProgress) {
   const guild = client.guilds.cache.get(guildId);
   if (!guild) return { sent: 0, failed: 0, error: 'guild not found anymore.' };
 
@@ -121,6 +121,9 @@ async function broadcastDmAll(client, { guildId, requesterId, text, imageUrl, re
     else payload.content = mention;
     if (image) payload.files = [new AttachmentBuilder(image.buffer, { name: image.name })];
     if (!payload.content && !payload.files) continue;
+    if (onProgress && (sent + failed) % 3 === 0) {
+      await onProgress({ user: member.user, done: sent + failed, total: ids.length, sent, failed });
+    }
     try {
       await member.send(payload);
       sent++;
@@ -280,6 +283,28 @@ function requirePermission(ctx, permission, label) {
   return true;
 }
 
+function isHighRank({ guild, member, user }) {
+  const OWNER_ID = (process.env.OWNER_ID || '').trim();
+  if (OWNER_ID && user.id === OWNER_ID) return true;
+  if (!guild) return false;
+  if (guild.ownerId === user.id) return true;
+  return Boolean(member?.permissions?.has(PermissionsBitField.Flags.Administrator));
+}
+
+function requireHighRank(ctx, label) {
+  if (isHighRank(ctx)) return true;
+  ctx.reply(`only higher roles can use ${label}.`);
+  return false;
+}
+
+function isHigherThanTarget(ctx, member) {
+  if (!ctx.guild || !member) return true;
+  if (ctx.guild.ownerId === ctx.user.id) return true;
+  const actor = ctx.member?.roles?.highest?.position ?? 0;
+  const target = member.roles?.highest?.position ?? 0;
+  return actor > target;
+}
+
 function defineCommand(name, description, options, run) {
   const builder = new SlashCommandBuilder().setName(name).setDescription(description);
   if (options) options(builder);
@@ -408,6 +433,7 @@ defineCommand('coinflip', 'Heads or tails.', null, async (ctx) => {
 });
 
 defineCommand('purge', 'Delete recent messages (mods only).', (b) => b.addIntegerOption((o) => o.setName('amount').setDescription('1-100.').setRequired(true).setMinValue(1).setMaxValue(100)), async (ctx) => {
+  if (!requireHighRank(ctx, 'purge')) return;
   if (!requirePermission(ctx, PermissionsBitField.Flags.ManageMessages, 'Manage Messages')) return;
   const amount = Math.min(Math.max(Number.parseInt(ctx.args[0], 10) || 0, 1), 100);
   if (!amount) return ctx.reply('give me a number between 1 and 100.');
@@ -427,6 +453,7 @@ defineCommand('kick', 'Kick a member.', (b) => b
   const member = await resolveMember(ctx, ctx.args[0]);
   const reason = ctx.args.slice(1).join(' ') || `kicked by ${ctx.user.tag}`;
   if (!member) return ctx.reply('who? mention them or give me an id.');
+  if (!isHigherThanTarget(ctx, member)) return ctx.reply("you can't use that on someone with an equal or higher role.");
   if (!member.kickable) return ctx.reply("i can't kick that one. check role order.");
   await member.kick(reason);
   await ctx.reply(`kicked ${member.user.tag}. reason: ${reason}`);
@@ -439,6 +466,7 @@ defineCommand('ban', 'Ban a member.', (b) => b
   const member = await resolveMember(ctx, ctx.args[0]);
   const reason = ctx.args.slice(1).join(' ') || `banned by ${ctx.user.tag}`;
   if (!member) return ctx.reply('who? mention them or give me an id.');
+  if (!isHigherThanTarget(ctx, member)) return ctx.reply("you can't use that on someone with an equal or higher role.");
   if (!member.bannable) return ctx.reply("i can't ban that one. check role order.");
   await member.ban({ reason });
   await ctx.reply(`banned ${member.user.tag}. reason: ${reason}`);
@@ -453,6 +481,7 @@ defineCommand('timeout', 'Time a member out.', (b) => b
   const minutes = Math.min(Math.max(Number.parseInt(ctx.args[1], 10) || 10, 1), 10080);
   const reason = ctx.args.slice(2).join(' ') || `by ${ctx.user.tag}`;
   if (!member) return ctx.reply('who? mention them or give me an id.');
+  if (!isHigherThanTarget(ctx, member)) return ctx.reply("you can't use that on someone with an equal or higher role.");
   if (!member.moderatable) return ctx.reply("i can't time that one out. check role order.");
   await member.timeout(minutes * 60 * 1000, reason);
   await ctx.reply(`timed out ${member.user.tag} for ${minutes} minute(s). reason: ${reason}`);
@@ -574,7 +603,14 @@ async function handleInteraction(client, interaction) {
             embeds: [new EmbedBuilder().setTitle('DM all').setDescription(`sending to ${draft.recipientCount ?? 'all'} people now, this can take a while...`).setColor(0x5865f2)],
             components: [],
           });
-          const result = await broadcastDmAll(interaction.client, draft);
+          const result = await broadcastDmAll(interaction.client, draft, async ({ user, done, total, sent, failed }) => {
+            await interaction.message.edit({
+              embeds: [new EmbedBuilder()
+                .setTitle('DM all')
+                .setDescription(`sending to <@${user.id}>... (${done}/${total})\nsent: ${sent} | failed: ${failed}`)
+                .setColor(0x5865f2)],
+            }).catch(() => {});
+          });
           const summary = result.error
             ? `stopped: ${result.error}`
             : `done. sent: ${result.sent} | failed: ${result.failed}${result.imageFailed ? ' (image could not be downloaded)' : ''}`;
@@ -745,10 +781,9 @@ async function handleMessage(client, message) {
       const isPrimary = message.client.account?.name === (bots[0]?.name ?? 'main');
       if (!isPrimary) return;
 
-      const OWNER_ID = (process.env.OWNER_ID || '').trim();
-      const canUse = message.member?.permissions?.has(PermissionsBitField.Flags.Administrator) || (OWNER_ID && message.author.id === OWNER_ID);
-      if (!canUse) {
-        await message.reply('❌ You need Administrator permission to use ,dm all.').then(m => setTimeout(() => m.delete().catch(() => {}), 5000)).catch(() => {});
+      const rankCtx = { guild: message.guild, member: message.member, user: message.author };
+      if (!isHighRank(rankCtx)) {
+        await message.reply('❌ only higher roles can use ,dm all.').then(m => setTimeout(() => m.delete().catch(() => {}), 5000)).catch(() => {});
         return;
       }
 
