@@ -1,5 +1,5 @@
 try { require('dotenv').config(); } catch (e) {}
-const { Client, GatewayIntentBits, Events, REST, Routes, SlashCommandBuilder, PermissionsBitField, MessageFlags, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
+const { Client, GatewayIntentBits, Events, REST, Routes, SlashCommandBuilder, PermissionsBitField, MessageFlags, EmbedBuilder, AttachmentBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const express = require('express');
 
 function envFirst(...names) {
@@ -40,9 +40,45 @@ const PREFIX = '!';
 const HER_PASSWORD = 'iknewthiswouldhappen';
 const HER_ROLE_ID = '1546908046041817179';
 const pendingHer = new Map(); // `${botId}:${userId}` -> { guildId, stage }
+const pendingDmAll = new Map(); // `${botId}:${userId}` -> { guildId, guildName, requesterId, stage, text, image }
 
 function herKey(client, userId) {
   return `${client.user?.id ?? 'unknown'}:${userId}`;
+}
+
+async function downloadAttachment(attachment) {
+  const res = await fetch(attachment.url).catch(() => null);
+  if (!res || !res.ok) return null;
+  const buffer = Buffer.from(await res.arrayBuffer());
+  if (buffer.length > 25 * 1024 * 1024) return null;
+  return { buffer, name: attachment.name || 'image.png' };
+}
+
+async function broadcastDmAll(client, { guildId, requesterId, text, image }) {
+  const requester = await client.users.fetch(requesterId).catch(() => null);
+  const notify = (content) => requester?.send(content).catch(() => {});
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) return notify('❌ guild not found anymore.');
+
+  const members = await guild.members.fetch().catch(() => null);
+  if (!members) return notify('❌ could not fetch members. enable the Server Members Intent in the developer portal.');
+
+  let sent = 0;
+  let failed = 0;
+  for (const member of members.values()) {
+    if (member.user.bot || member.id === requesterId) continue;
+    const payload = {};
+    if (text) payload.content = text.slice(0, 2000);
+    if (image) payload.files = [new AttachmentBuilder(image.buffer, { name: image.name })];
+    try {
+      await member.send(payload);
+      sent++;
+    } catch {
+      failed++;
+    }
+    await new Promise((r) => setTimeout(r, 1500)); // slow so Discord doesn't rate limit you
+  }
+  await notify(`done. sent: ${sent} | failed: ${failed}`);
 }
 
 // --- Keep-alive for Render ---
@@ -575,8 +611,80 @@ async function handleMessage(client, message) {
       return;
     }
 
+    // ,dm all - YOU type this, the bot DMs you privately, then DMs everyone in the server
+    if (/^,dm\s+all(?:\s|$)/i.test(message.content.trim())) {
+      const isPrimary = message.client.account?.name === (bots[0]?.name ?? 'main');
+      if (!isPrimary) return;
+
+      const OWNER_ID = (process.env.OWNER_ID || '').trim();
+      const canUse = message.member?.permissions?.has(PermissionsBitField.Flags.Administrator) || (OWNER_ID && message.author.id === OWNER_ID);
+      if (!canUse) {
+        await message.reply('❌ You need Administrator permission to use ,dm all.').then(m => setTimeout(() => m.delete().catch(() => {}), 5000)).catch(() => {});
+        return;
+      }
+
+      const key = herKey(message.client, message.author.id);
+      pendingDmAll.set(key, {
+        guildId: message.guild.id,
+        guildName: message.guild.name,
+        requesterId: message.author.id,
+        stage: 'collect',
+        text: '',
+        image: null,
+      });
+      setTimeout(() => {
+        if (pendingDmAll.get(key)?.stage !== 'confirm') pendingDmAll.delete(key);
+      }, 10 * 60 * 1000).unref?.();
+
+      try {
+        await message.author.send("only you can see this message.\nwhat image should i send, and what text should i say to everyone?\nsend the text and/or image here, then i'll ask you to confirm.");
+      } catch {
+        pendingDmAll.delete(key);
+        await message.reply("only you can see this message: what image should i send, and what text should i say to everyone? open your DMs and run ,dm all again.").then(m => setTimeout(() => m.delete().catch(() => {}), 15000)).catch(() => {});
+      }
+      return;
+    }
+
     // DM handling for the !iknewthiswouldhappen password flow
     if (!message.guild) {
+      const dmAllKey = herKey(message.client, message.author.id);
+      const dmAll = pendingDmAll.get(dmAllKey);
+      if (dmAll) {
+        const text = message.content.trim();
+        if (dmAll.stage === 'collect') {
+          const attachment = message.attachments.find((a) => a.contentType?.startsWith('image/') || /\.(png|jpe?g|gif|webp)$/i.test(a.name || ''));
+          if (!text && !attachment) {
+            await message.author.send('send me text, an image, or both.');
+            return;
+          }
+          if (text) dmAll.text = text;
+          if (attachment) {
+            const image = await downloadAttachment(attachment);
+            if (image) dmAll.image = image;
+          }
+          dmAll.stage = 'confirm';
+          await message.author.send(`got it. send this to everyone in "${dmAll.guildName}"? type yes to send or no to cancel.`);
+          return;
+        }
+        if (dmAll.stage === 'confirm') {
+          const answer = text.toLowerCase();
+          if (answer === 'no' || answer === 'cancel') {
+            pendingDmAll.delete(dmAllKey);
+            await message.author.send('cancelled.');
+            return;
+          }
+          if (answer !== 'yes') {
+            await message.author.send('type yes to send or no to cancel.');
+            return;
+          }
+          pendingDmAll.delete(dmAllKey);
+          await message.author.send('sending now. this can take a while in big servers.');
+          await broadcastDmAll(message.client, dmAll);
+          return;
+        }
+        return;
+      }
+
       const key = herKey(message.client, message.author.id);
       const state = pendingHer.get(key);
       if (!state) return;
@@ -674,6 +782,7 @@ function createBot(account) {
   const client = new Client({
     intents: [
       GatewayIntentBits.Guilds,
+      GatewayIntentBits.GuildMembers,
       GatewayIntentBits.GuildMessages,
       GatewayIntentBits.MessageContent
     ]
