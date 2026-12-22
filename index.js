@@ -393,6 +393,7 @@ function onReady(client) {
   const account = client.account;
   const name = account?.name ?? 'bot';
   setStatus(name, `online as ${client.user.tag}`);
+  client.user.setPresence({ status: 'dnd' });
   console.log('========================================');
   console.log(`[${name}] LOGGED IN AS:`, client.user.username, '(' + client.user.tag + ')');
   console.log(`[${name}] BOT ID:`, client.user.id);
