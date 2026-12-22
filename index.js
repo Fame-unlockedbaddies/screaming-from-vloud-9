@@ -467,11 +467,15 @@ async function handleInteraction(client, interaction) {
       draft.text = interaction.fields.getTextInputValue('dm_all_text').trim();
       draft.imageUrl = interaction.fields.getTextInputValue('dm_all_image').trim();
 
+      const recipientText = draft.recipientCount == null
+        ? 'could not count members'
+        : `${draft.recipientCount} people${draft.recipientSample?.length ? ` - e.g. ${draft.recipientSample.join(', ')}${draft.recipientCount > draft.recipientSample.length ? ', ...' : ''}` : ''}`;
+
       const preview = new EmbedBuilder()
         .setTitle('DM all')
         .setColor(0x5865f2)
         .setDescription(draft.text || '(no text)')
-        .addFields({ name: 'Image', value: draft.imageUrl || 'none' })
+        .addFields({ name: 'Image', value: draft.imageUrl || 'none' }, { name: 'Recipients', value: recipientText })
         .setFooter({ text: `to everyone in ${draft.guildName}` });
 
       await interaction.update({
@@ -518,7 +522,7 @@ async function handleInteraction(client, interaction) {
         if (interaction.customId === 'dm_all_send') {
           pendingDmAll.delete(key);
           await interaction.update({
-            embeds: [new EmbedBuilder().setTitle('DM all').setDescription('sending now, this can take a while...').setColor(0x5865f2)],
+            embeds: [new EmbedBuilder().setTitle('DM all').setDescription(`sending to ${draft.recipientCount ?? 'all'} people now, this can take a while...`).setColor(0x5865f2)],
             components: [],
           });
           const result = await broadcastDmAll(interaction.client, draft);
@@ -700,18 +704,27 @@ async function handleMessage(client, message) {
       }
 
       const key = herKey(message.client, message.author.id);
+      const members = await message.guild.members.fetch().catch(() => null);
+      const recipients = members ? [...members.values()].filter((m) => !m.user.bot && m.id !== message.author.id) : null;
       pendingDmAll.set(key, {
         guildId: message.guild.id,
         guildName: message.guild.name,
         requesterId: message.author.id,
         text: '',
         imageUrl: '',
+        recipientCount: recipients ? recipients.length : null,
+        recipientSample: recipients ? recipients.slice(0, 8).map((m) => m.user.username) : [],
       });
       setTimeout(() => pendingDmAll.delete(key), 15 * 60 * 1000).unref?.();
+
+      const recipientsLine = recipients
+        ? `${recipients.length} people${recipients.length > 0 ? ` - e.g. ${recipients.slice(0, 8).map((m) => m.user.username).join(', ')}${recipients.length > 8 ? ', ...' : ''}` : ''}`
+        : 'could not count members (enable the Server Members Intent)';
 
       const embed = new EmbedBuilder()
         .setTitle('DM all')
         .setDescription(`only you can use these buttons.\nwhat image should i send, and what text should i say to everyone in **${message.guild.name}**?`)
+        .addFields({ name: 'Recipients', value: recipientsLine })
         .setColor(0x5865f2)
         .setFooter({ text: `requested by ${message.author.tag}` });
 
