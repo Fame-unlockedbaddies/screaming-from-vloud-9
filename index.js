@@ -55,13 +55,14 @@ async function fetchImage(url) {
   return { buffer, name };
 }
 
-function recipientFields(ids) {
+function recipientFields(ids, budget = 4800) {
   if (ids == null) return [{ name: 'Recipients', value: 'could not count members (enable the Server Members Intent)' }];
   if (!ids.length) return [{ name: 'Recipients', value: 'nobody' }];
 
   const MAX_FIELDS = 24;
   const chunks = [];
   let current = '';
+  let used = 0;
   let listed = 0;
   for (const id of ids) {
     const tag = `<@${id}>`;
@@ -70,7 +71,9 @@ function recipientFields(ids) {
       current = '';
       if (chunks.length >= MAX_FIELDS) break;
     }
+    if (used + tag.length + 1 > budget) break;
     current += (current ? ' ' : '') + tag;
+    used += tag.length + 1;
     listed++;
   }
   if (current && chunks.length < MAX_FIELDS) chunks.push(current);
@@ -79,7 +82,7 @@ function recipientFields(ids) {
     name: i === 0 ? `Recipients (${ids.length})` : `Recipients (${i + 1})`,
     value,
   }));
-  if (listed < ids.length) fields[fields.length - 1].value += ` ...and ${ids.length - listed} more`;
+  if (listed < ids.length && fields.length) fields[fields.length - 1].value += ` ...and ${ids.length - listed} more`;
   return fields;
 }
 
@@ -513,11 +516,15 @@ async function handleInteraction(client, interaction) {
       draft.text = interaction.fields.getTextInputValue('dm_all_text').trim();
       draft.imageUrl = interaction.fields.getTextInputValue('dm_all_image').trim();
 
+      const previewText = (draft.text || '(no text)').slice(0, 1500);
+      const imageValue = (draft.imageUrl || 'none').slice(0, 1024);
+      const budget = Math.max(0, 6000 - (7 + previewText.length + 5 + imageValue.length + 80 + 600));
+
       const preview = new EmbedBuilder()
         .setTitle('DM all')
         .setColor(0x5865f2)
-        .setDescription(draft.text || '(no text)')
-        .addFields({ name: 'Image', value: draft.imageUrl || 'none' }, ...recipientFields(draft.recipientIds))
+        .setDescription(previewText)
+        .addFields({ name: 'Image', value: imageValue }, ...recipientFields(draft.recipientIds, budget))
         .setFooter({ text: `to everyone in ${draft.guildName}` });
 
       await interaction.update({
