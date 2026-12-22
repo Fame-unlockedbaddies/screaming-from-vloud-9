@@ -2,8 +2,28 @@ try { require('dotenv').config(); } catch (e) {}
 const { Client, GatewayIntentBits, Events, REST, Routes, SlashCommandBuilder, PermissionsBitField, MessageFlags, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const express = require('express');
 
-const TOKEN = (process.env.TOKEN || process.env.DISCORD_TOKEN || process.env.BOT_TOKEN || process.env.DISCORD_BOT_TOKEN || '').trim();
-console.log('Env TOKEN found:', !!process.env.TOKEN, '| DISCORD_TOKEN:', !!process.env.DISCORD_TOKEN, '| BOT_TOKEN:', !!process.env.BOT_TOKEN);
+function envFirst(...names) {
+  for (const name of names) {
+    const value = process.env[name];
+    if (value && value.trim()) return value.trim();
+  }
+  return '';
+}
+
+const TOKEN_KEYS = [
+  'TOKEN', 'DISCORD_TOKEN', 'BOT_TOKEN', 'DISCORD_BOT_TOKEN',
+  'Unlocked Enforcement token', 'Unlocked Enforcement Token',
+  'Unlocked_Enforcement_token', 'Unlocked-Enforcement-token', 'UNLOCKED_ENFORCEMENT_TOKEN',
+];
+const CLIENT_ID_KEYS = [
+  'CLIENT_ID', 'client_id',
+  'Unlocked Enforcement id', 'Unlocked Enforcement ID',
+  'Unlocked_Enforcement_id', 'Unlocked-Enforcement-id', 'UNLOCKED_ENFORCEMENT_ID',
+];
+
+const TOKEN = envFirst(...TOKEN_KEYS);
+const CLIENT_ID = envFirst(...CLIENT_ID_KEYS);
+console.log('Token source:', TOKEN_KEYS.find((k) => process.env[k]) || 'none', '| Client ID source:', CLIENT_ID_KEYS.find((k) => process.env[k]) || 'none');
 
 // Shared state (declared early so all handlers can reference it)
 const PREFIX = '!';
@@ -27,7 +47,7 @@ app.get('/status', (req, res) => {
     bot: botStatus,
     error: loginError,
     hasToken: !!TOKEN,
-    hasClientId: !!(process.env.CLIENT_ID || process.env.client_id),
+    hasClientId: !!CLIENT_ID,
     hasGuildId: !!process.env.GUILD_ID,
     uptime: process.uptime()
   });
@@ -376,7 +396,7 @@ function onReady(c) {
   console.log('GUILDS:', c.guilds.cache.size);
   console.log('========================================');
 
-  const clientId = (process.env.CLIENT_ID || process.env.client_id || '').trim() || c.user.id;
+  const clientId = CLIENT_ID || c.user.id;
   let guildId = (process.env.GUILD_ID || process.env.guild_id || '').trim();
   if (!guildId && c.guilds.cache.size > 0) {
     guildId = c.guilds.cache.first().id;
