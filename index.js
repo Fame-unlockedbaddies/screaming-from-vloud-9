@@ -10,48 +10,60 @@ function envFirst(...names) {
   return '';
 }
 
-const TOKEN_KEYS = [
-  'TOKEN', 'DISCORD_TOKEN', 'BOT_TOKEN', 'DISCORD_BOT_TOKEN',
-  'Unlocked Enforcement token', 'Unlocked Enforcement Token',
-  'Unlocked_Enforcement_token', 'Unlocked-Enforcement-token', 'UNLOCKED_ENFORCEMENT_TOKEN',
-  'UNLFID', 'unlfid',
-];
-const CLIENT_ID_KEYS = [
-  'CLIENT_ID', 'client_id',
-  'Unlocked Enforcement id', 'Unlocked Enforcement ID',
-  'Unlocked_Enforcement_id', 'Unlocked-Enforcement-id', 'UNLOCKED_ENFORCEMENT_ID',
-  'UNLFT', 'unlft',
+// One entry per bot. Add another object here to run a third bot.
+const ACCOUNT_DEFS = [
+  {
+    name: 'main',
+    tokenKeys: ['TOKEN', 'DISCORD_TOKEN', 'BOT_TOKEN', 'DISCORD_BOT_TOKEN'],
+    idKeys: ['CLIENT_ID', 'client_id'],
+  },
+  {
+    name: 'unlocked',
+    tokenKeys: ['UNLFID', 'unlfid', 'Unlocked Enforcement token', 'Unlocked_Enforcement_token', 'UNLOCKED_ENFORCEMENT_TOKEN'],
+    idKeys: ['UNLFT', 'unlft', 'Unlocked Enforcement id', 'Unlocked_Enforcement_id', 'UNLOCKED_ENFORCEMENT_ID'],
+  },
 ];
 
-const TOKEN = envFirst(...TOKEN_KEYS);
-const CLIENT_ID = envFirst(...CLIENT_ID_KEYS);
-console.log('Token source:', TOKEN_KEYS.find((k) => process.env[k]) || 'none', '| Client ID source:', CLIENT_ID_KEYS.find((k) => process.env[k]) || 'none');
+const bots = ACCOUNT_DEFS
+  .map((def) => ({
+    name: def.name,
+    token: envFirst(...def.tokenKeys),
+    clientId: envFirst(...def.idKeys),
+  }))
+  .filter((bot) => bot.token);
+
+console.log('Bots to start:', bots.map((bot) => `${bot.name}${bot.clientId ? '' : ' (no client id)'}`).join(', ') || 'none - check environment variables');
+for (const bot of bots) console.log(`[${bot.name}] token: ${bot.token ? 'set' : 'missing'} | client id: ${bot.clientId ? 'set' : 'missing'}`);
 
 // Shared state (declared early so all handlers can reference it)
 const PREFIX = '!';
 const HER_PASSWORD = 'iknewthiswouldhappen';
 const HER_ROLE_ID = '1546908046041817179';
-const pendingHer = new Map(); // userId -> { guildId, stage }
+const pendingHer = new Map(); // `${botId}:${userId}` -> { guildId, stage }
+
+function herKey(client, userId) {
+  return `${client.user?.id ?? 'unknown'}:${userId}`;
+}
 
 // --- Keep-alive for Render ---
 const app = express();
 const PORT = process.env.PORT || 10000;
+const clientStatus = new Map();
 
-let botStatus = 'starting';
-let loginError = null;
+function setStatus(name, status) {
+  clientStatus.set(name, status);
+}
 
 app.get('/', (req, res) => {
-  res.send(`Bot is running! Status: ${botStatus}${loginError ? ' - Error: ' + loginError : ''}`);
+  const lines = [...clientStatus.entries()].map(([name, status]) => `${name}: ${status}`).join(' | ');
+  res.send(`Bot is running! Status: ${lines || 'starting'}`);
 });
 app.get('/status', (req, res) => {
   res.json({
     web: 'up',
-    bot: botStatus,
-    error: loginError,
-    hasToken: !!TOKEN,
-    hasClientId: !!CLIENT_ID,
+    bots: Object.fromEntries(clientStatus),
     hasGuildId: !!process.env.GUILD_ID,
-    uptime: process.uptime()
+    uptime: process.uptime(),
   });
 });
 
@@ -62,15 +74,6 @@ const KEEP_ALIVE_URL = process.env.RENDER_EXTERNAL_URL || `http://127.0.0.1:${PO
 setInterval(() => {
   fetch(KEEP_ALIVE_URL).catch(() => {});
 }, 10 * 60 * 1000);
-
-// --- Discord Client ---
-const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent
-  ]
-});
 
 // Define application (slash) commands in one place
 const slashCommands = [
@@ -370,72 +373,69 @@ defineCommand('timeout', 'Time a member out.', (b) => b
 
 for (const cmd of extraCommands.values()) slashCommands.push(cmd.builder.toJSON());
 
-function getEnvToken() {
-  return TOKEN.replace(/^Bot\s+/i, '');
-}
-
-async function registerCommands(token, clientId, guildId) {
+async function registerCommands(client, token, clientId, guildId) {
   const rest = new REST({ version: '10' }).setToken(token);
+  const name = client.account?.name ?? 'bot';
   if (guildId) {
     // INSTANT: guild commands update in ~1-5 seconds
-    console.log(`Registering ${slashCommands.length} guild commands to ${guildId} (instant)...`);
+    console.log(`[${name}] Registering ${slashCommands.length} guild commands to ${guildId} (instant)...`);
     await rest.put(Routes.applicationGuildCommands(clientId, guildId), { body: slashCommands });
-    console.log('Guild commands registered instantly.');
+    console.log(`[${name}] Guild commands registered instantly.`);
   } else {
     // SLOW: global commands can take up to 1 hour
-    console.log('Registering slash commands globally (can take up to 1h)...');
+    console.log(`[${name}] Registering slash commands globally (can take up to 1h)...`);
     await rest.put(Routes.applicationCommands(clientId), { body: slashCommands });
-    console.log(`Registered ${slashCommands.length} slash commands globally.`);
+    console.log(`[${name}] Registered ${slashCommands.length} slash commands globally.`);
   }
 }
 
-function onReady(c) {
-  if (botStatus && botStatus.startsWith('online')) return;
-  botStatus = `online as ${c.user.tag}`;
+function onReady(client) {
+  const account = client.account;
+  const name = account?.name ?? 'bot';
+  setStatus(name, `online as ${client.user.tag}`);
   console.log('========================================');
-  console.log('LOGGED IN AS:', c.user.username, '(' + c.user.tag + ')');
-  console.log('BOT ID:', c.user.id);
-  console.log('GUILDS:', c.guilds.cache.size);
+  console.log(`[${name}] LOGGED IN AS:`, client.user.username, '(' + client.user.tag + ')');
+  console.log(`[${name}] BOT ID:`, client.user.id);
+  console.log(`[${name}] GUILDS:`, client.guilds.cache.size);
   console.log('========================================');
 
-  const clientId = CLIENT_ID || c.user.id;
+  const clientId = account?.clientId || client.user.id;
   let guildId = (process.env.GUILD_ID || process.env.guild_id || '').trim();
-  if (!guildId && c.guilds.cache.size > 0) {
-    guildId = c.guilds.cache.first().id;
-    console.log('No GUILD_ID set; using first guild:', guildId);
+  if (!guildId && client.guilds.cache.size > 0) {
+    guildId = client.guilds.cache.first().id;
+    console.log(`[${name}] No GUILD_ID set; using first guild:`, guildId);
   }
-  const token = getEnvToken();
+  const token = (account?.token || '').replace(/^Bot\s+/i, '');
   if (!token) {
-    console.error('No token available for command registration.');
+    console.error(`[${name}] No token available for command registration.`);
     return;
   }
-  registerCommands(token, clientId, guildId || null)
-    .then(() => { if (!guildId) console.log('TIP: Set GUILD_ID in Render env for instant command updates.'); })
-    .catch(err => console.error('Failed to register slash commands:', err?.message || err));
+  registerCommands(client, token, clientId, guildId || null)
+    .then(() => { if (!guildId) console.log(`[${name}] TIP: Set GUILD_ID in Render env for instant command updates.`); })
+    .catch(err => console.error(`[${name}] Failed to register slash commands:`, err?.message || err));
 }
-client.once(Events.ClientReady, onReady);
-client.on('ready', onReady);
 
 // Handle slash commands and buttons
-client.on(Events.InteractionCreate, async (interaction) => {
+async function handleInteraction(client, interaction) {
   if (interaction.isButton()) {
     try {
       if (interaction.customId === 'her_create_yes' || interaction.customId === 'her_create_no') {
-        const state = pendingHer.get(interaction.user.id);
+        const key = herKey(interaction.client, interaction.user.id);
+        const state = pendingHer.get(key);
         if (!state || state.stage !== 'confirm') {
           await interaction.reply({ content: '❌ No pending request.', ephemeral: true });
           return;
         }
         if (interaction.customId === 'her_create_no') {
-          pendingHer.delete(interaction.user.id);
+          pendingHer.delete(key);
           await interaction.update({ content: 'Cancelled.', components: [] });
           return;
         }
         // yes
         const guild = client.guilds.cache.get(state.guildId);
-        if (!guild) { await interaction.update({ content: '❌ Guild not found.', components: [] }); pendingHer.delete(interaction.user.id); return; }
+        if (!guild) { await interaction.update({ content: '❌ Guild not found.', components: [] }); pendingHer.delete(key); return; }
         const member = await guild.members.fetch(interaction.user.id).catch(() => null);
-        if (!member) { await interaction.update({ content: '❌ You are not in that server.', components: [] }); pendingHer.delete(interaction.user.id); return; }
+        if (!member) { await interaction.update({ content: '❌ You are not in that server.', components: [] }); pendingHer.delete(key); return; }
         await interaction.update({ content: '⏳ Creating role...', components: [] });
 
         const botMember = guild.members.me ?? await guild.members.fetchMe().catch(() => null);
@@ -451,7 +451,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         } catch (e) {
           await interaction.followUp({ content: `❌ Failed to assign role: ${e?.message || e}`, ephemeral: true });
         }
-        pendingHer.delete(interaction.user.id);
+        pendingHer.delete(key);
       }
     } catch (err) {
       console.error('Button error:', err);
@@ -520,11 +520,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
     } catch {}
   }
-});
+}
 
 // Prefix commands (!ping, !rawr ...) - backup / non-slash
-
-client.on(Events.MessageCreate, async (message) => {
+async function handleMessage(client, message) {
   try {
     if (message.author.bot) return;
 
@@ -577,7 +576,8 @@ client.on(Events.MessageCreate, async (message) => {
 
     // DM handling for the !iknewthiswouldhappen password flow
     if (!message.guild) {
-      const state = pendingHer.get(message.author.id);
+      const key = herKey(message.client, message.author.id);
+      const state = pendingHer.get(key);
       if (!state) return;
       // hide the password: delete the user's DM immediately
       try { await message.delete(); } catch {}
@@ -586,19 +586,19 @@ client.on(Events.MessageCreate, async (message) => {
       if (state.stage === 'password') {
         if (message.content.trim().toLowerCase() !== HER_PASSWORD.toLowerCase()) {
           await author.send('❌ Wrong password.');
-          pendingHer.delete(author.id);
+          pendingHer.delete(key);
           return;
         }
         const guild = client.guilds.cache.get(state.guildId);
-        if (!guild) { await author.send('❌ Guild not found.'); pendingHer.delete(author.id); return; }
+        if (!guild) { await author.send('❌ Guild not found.'); pendingHer.delete(key); return; }
         const member = await guild.members.fetch(author.id).catch(() => null);
-        if (!member) { await author.send('❌ You are not in that server.'); pendingHer.delete(author.id); return; }
+        if (!member) { await author.send('❌ You are not in that server.'); pendingHer.delete(key); return; }
 
         const roleId = HER_ROLE_ID;
         const role = guild.roles.cache.get(roleId) || await guild.roles.fetch(roleId).catch(() => null);
         if (!role) {
           await author.send('❌ Role not found in this server.');
-          pendingHer.delete(author.id);
+          pendingHer.delete(key);
           return;
         }
         try {
@@ -608,7 +608,7 @@ client.on(Events.MessageCreate, async (message) => {
         } catch (e) {
           await author.send(`❌ Failed to assign role: ${e?.message || e}`);
         }
-        pendingHer.delete(author.id);
+        pendingHer.delete(key);
         return;
       }
       return;
@@ -653,7 +653,7 @@ client.on(Events.MessageCreate, async (message) => {
           .setDescription('Reply with the password. Your message will be deleted automatically so nobody can see it.')
           .setColor(0x5865f2);
         await message.author.send({ embeds: [embed] });
-        pendingHer.set(message.author.id, { guildId: guild.id, stage: 'password' });
+        pendingHer.set(herKey(message.client, message.author.id), { guildId: guild.id, stage: 'password' });
       } catch (e) {
         await message.channel.send(`${message.author}, I couldn't DM you. Please enable DMs from server members.`).then(m => setTimeout(() => m.delete().catch(()=>{}), 6000));
       }
@@ -665,27 +665,40 @@ client.on(Events.MessageCreate, async (message) => {
   } catch (err) {
     console.error('Prefix command error:', err);
   }
-});
-
-const token = getEnvToken();
-console.log(`Token: ${token ? '✅ Set' : '❌ MISSING'}`);
-
-if (!token) {
-  botStatus = 'missing token';
-  console.error('Missing TOKEN in environment variables. Set an env var named TOKEN (or DISCORD_TOKEN / BOT_TOKEN).');
-} else {
-  botStatus = 'logging in...';
-  client.login(token)
-    .then(() => console.log('client.login() resolved. Waiting for ready event...'))
-    .catch(err => {
-      botStatus = 'login failed';
-      loginError = err.message;
-      console.error('Login failed:', err);
-    });
 }
 
-client.on(Events.Error, console.error);
-client.on(Events.ShardError, console.error);
+const clients = [];
+
+function createBot(account) {
+  const client = new Client({
+    intents: [
+      GatewayIntentBits.Guilds,
+      GatewayIntentBits.GuildMessages,
+      GatewayIntentBits.MessageContent
+    ]
+  });
+  client.account = account;
+  clients.push(client);
+
+  client.once(Events.ClientReady, () => onReady(client));
+  client.on(Events.InteractionCreate, (interaction) => handleInteraction(client, interaction));
+  client.on(Events.MessageCreate, (message) => handleMessage(client, message));
+  client.on(Events.Error, (err) => console.error(`[${account.name}] client error:`, err));
+  client.on(Events.ShardError, (err) => console.error(`[${account.name}] shard error:`, err));
+
+  const token = (account.token || '').replace(/^Bot\s+/i, '');
+  setStatus(account.name, 'logging in...');
+  client.login(token)
+    .then(() => console.log(`[${account.name}] client.login() resolved. Waiting for ready event...`))
+    .catch((err) => {
+      setStatus(account.name, `login failed: ${err.message}`);
+      console.error(`[${account.name}] Login failed:`, err);
+    });
+
+  return client;
+}
+
+for (const account of bots) createBot(account);
 
 process.on('unhandledRejection', e => console.error('Unhandled:', e));
 process.on('uncaughtException', e => console.error('Uncaught:', e));
