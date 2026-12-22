@@ -14,11 +14,13 @@ const TOKEN_KEYS = [
   'TOKEN', 'DISCORD_TOKEN', 'BOT_TOKEN', 'DISCORD_BOT_TOKEN',
   'Unlocked Enforcement token', 'Unlocked Enforcement Token',
   'Unlocked_Enforcement_token', 'Unlocked-Enforcement-token', 'UNLOCKED_ENFORCEMENT_TOKEN',
+  'UNLFID', 'unlfid',
 ];
 const CLIENT_ID_KEYS = [
   'CLIENT_ID', 'client_id',
   'Unlocked Enforcement id', 'Unlocked Enforcement ID',
   'Unlocked_Enforcement_id', 'Unlocked-Enforcement-id', 'UNLOCKED_ENFORCEMENT_ID',
+  'UNLFT', 'unlft',
 ];
 
 const TOKEN = envFirst(...TOKEN_KEYS);
