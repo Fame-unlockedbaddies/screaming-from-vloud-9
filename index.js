@@ -1,5 +1,5 @@
 try { require('dotenv').config(); } catch (e) {}
-const { Client, GatewayIntentBits, Events, REST, Routes, SlashCommandBuilder, PermissionsBitField, MessageFlags, EmbedBuilder, AttachmentBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
+const { Client, GatewayIntentBits, Events, REST, Routes, SlashCommandBuilder, PermissionsBitField, MessageFlags, EmbedBuilder, AttachmentBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle, ActivityType } = require('discord.js');
 const express = require('express');
 
 function envFirst(...names) {
@@ -46,22 +46,23 @@ function herKey(client, userId) {
   return `${client.user?.id ?? 'unknown'}:${userId}`;
 }
 
-async function downloadAttachment(attachment) {
-  const res = await fetch(attachment.url).catch(() => null);
+async function fetchImage(url) {
+  const res = await fetch(url).catch(() => null);
   if (!res || !res.ok) return null;
   const buffer = Buffer.from(await res.arrayBuffer());
   if (buffer.length > 25 * 1024 * 1024) return null;
-  return { buffer, name: attachment.name || 'image.png' };
+  const name = (url.split('?')[0].split('/').pop() || 'image.png').slice(-60);
+  return { buffer, name };
 }
 
-async function broadcastDmAll(client, { guildId, requesterId, text, image }) {
-  const requester = await client.users.fetch(requesterId).catch(() => null);
-  const notify = (content) => requester?.send(content).catch(() => {});
+async function broadcastDmAll(client, { guildId, requesterId, text, imageUrl }) {
   const guild = client.guilds.cache.get(guildId);
-  if (!guild) return notify('❌ guild not found anymore.');
+  if (!guild) return { sent: 0, failed: 0, error: 'guild not found anymore.' };
 
   const members = await guild.members.fetch().catch(() => null);
-  if (!members) return notify('❌ could not fetch members. enable the Server Members Intent in the developer portal.');
+  if (!members) return { sent: 0, failed: 0, error: 'could not fetch members. enable the Server Members Intent in the developer portal.' };
+
+  const image = imageUrl ? await fetchImage(imageUrl) : null;
 
   let sent = 0;
   let failed = 0;
@@ -70,6 +71,7 @@ async function broadcastDmAll(client, { guildId, requesterId, text, image }) {
     const payload = {};
     if (text) payload.content = text.slice(0, 2000);
     if (image) payload.files = [new AttachmentBuilder(image.buffer, { name: image.name })];
+    if (!payload.content && !payload.files) continue;
     try {
       await member.send(payload);
       sent++;
@@ -78,7 +80,7 @@ async function broadcastDmAll(client, { guildId, requesterId, text, image }) {
     }
     await new Promise((r) => setTimeout(r, 1500)); // slow so Discord doesn't rate limit you
   }
-  await notify(`done. sent: ${sent} | failed: ${failed}`);
+  return { sent, failed, imageFailed: Boolean(imageUrl) && !image };
 }
 
 // --- Keep-alive for Render ---
@@ -429,7 +431,7 @@ function onReady(client) {
   const account = client.account;
   const name = account?.name ?? 'bot';
   setStatus(name, `online as ${client.user.tag}`);
-  client.user.setPresence({ status: 'dnd' });
+  client.user.setPresence({ status: 'dnd', activities: [{ name: 'Monitoring & Maintaining Quality', type: ActivityType.Watching }] });
   console.log('========================================');
   console.log(`[${name}] LOGGED IN AS:`, client.user.username, '(' + client.user.tag + ')');
   console.log(`[${name}] BOT ID:`, client.user.id);
@@ -454,8 +456,82 @@ function onReady(client) {
 
 // Handle slash commands and buttons
 async function handleInteraction(client, interaction) {
+  if (interaction.isModalSubmit()) {
+    if (interaction.customId === 'dm_all_modal') {
+      const key = herKey(interaction.client, interaction.user.id);
+      const draft = pendingDmAll.get(key);
+      if (!draft || draft.requesterId !== interaction.user.id) {
+        await interaction.reply({ content: 'no draft open. run ,dm all again.', ephemeral: true });
+        return;
+      }
+      draft.text = interaction.fields.getTextInputValue('dm_all_text').trim();
+      draft.imageUrl = interaction.fields.getTextInputValue('dm_all_image').trim();
+
+      const preview = new EmbedBuilder()
+        .setTitle('DM all')
+        .setColor(0x5865f2)
+        .setDescription(draft.text || '(no text)')
+        .addFields({ name: 'Image', value: draft.imageUrl || 'none' })
+        .setFooter({ text: `to everyone in ${draft.guildName}` });
+
+      await interaction.update({
+        embeds: [preview],
+        components: [new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId('dm_all_send').setLabel('Send to everyone').setStyle(ButtonStyle.Danger),
+          new ButtonBuilder().setCustomId('dm_all_cancel').setLabel('Cancel').setStyle(ButtonStyle.Secondary),
+        )],
+      });
+    }
+    return;
+  }
+
   if (interaction.isButton()) {
     try {
+      if (interaction.customId.startsWith('dm_all_')) {
+        const key = herKey(interaction.client, interaction.user.id);
+        const draft = pendingDmAll.get(key);
+        if (!draft || draft.requesterId !== interaction.user.id) {
+          await interaction.reply({ content: 'only the person who ran ,dm all can use these buttons.', ephemeral: true });
+          return;
+        }
+        if (interaction.customId === 'dm_all_compose') {
+          const modal = new ModalBuilder().setCustomId('dm_all_modal').setTitle('DM everyone');
+          modal.addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder().setCustomId('dm_all_text').setLabel('What should i say?').setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(2000),
+            ),
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder().setCustomId('dm_all_image').setLabel('Image URL (optional)').setStyle(TextInputStyle.Short).setRequired(false),
+            ),
+          );
+          await interaction.showModal(modal);
+          return;
+        }
+        if (interaction.customId === 'dm_all_cancel') {
+          pendingDmAll.delete(key);
+          await interaction.update({
+            embeds: [new EmbedBuilder().setTitle('DM all').setDescription('cancelled.').setColor(0x2b2d31)],
+            components: [],
+          });
+          return;
+        }
+        if (interaction.customId === 'dm_all_send') {
+          pendingDmAll.delete(key);
+          await interaction.update({
+            embeds: [new EmbedBuilder().setTitle('DM all').setDescription('sending now, this can take a while...').setColor(0x5865f2)],
+            components: [],
+          });
+          const result = await broadcastDmAll(interaction.client, draft);
+          const summary = result.error
+            ? `stopped: ${result.error}`
+            : `done. sent: ${result.sent} | failed: ${result.failed}${result.imageFailed ? ' (image could not be downloaded)' : ''}`;
+          await interaction.message.edit({
+            embeds: [new EmbedBuilder().setTitle('DM all').setDescription(summary).setColor(0x2b2d31)],
+          }).catch(() => {});
+          return;
+        }
+      }
+
       if (interaction.customId === 'her_create_yes' || interaction.customId === 'her_create_no') {
         const key = herKey(interaction.client, interaction.user.id);
         const state = pendingHer.get(key);
@@ -611,7 +687,7 @@ async function handleMessage(client, message) {
       return;
     }
 
-    // ,dm all - YOU type this, the bot DMs you privately, then DMs everyone in the server
+    // ,dm all - YOU type this, the bot replies with a form, then DMs everyone in the server
     if (/^,dm\s+all(?:\s|$)/i.test(message.content.trim())) {
       const isPrimary = message.client.account?.name === (bots[0]?.name ?? 'main');
       if (!isPrimary) return;
@@ -628,63 +704,29 @@ async function handleMessage(client, message) {
         guildId: message.guild.id,
         guildName: message.guild.name,
         requesterId: message.author.id,
-        stage: 'collect',
         text: '',
-        image: null,
+        imageUrl: '',
       });
-      setTimeout(() => {
-        if (pendingDmAll.get(key)?.stage !== 'confirm') pendingDmAll.delete(key);
-      }, 10 * 60 * 1000).unref?.();
+      setTimeout(() => pendingDmAll.delete(key), 15 * 60 * 1000).unref?.();
 
-      try {
-        await message.author.send("only you can see this message.\nwhat image should i send, and what text should i say to everyone?\nsend the text and/or image here, then i'll ask you to confirm.");
-      } catch {
-        pendingDmAll.delete(key);
-        await message.reply("only you can see this message: what image should i send, and what text should i say to everyone? open your DMs and run ,dm all again.").then(m => setTimeout(() => m.delete().catch(() => {}), 15000)).catch(() => {});
-      }
+      const embed = new EmbedBuilder()
+        .setTitle('DM all')
+        .setDescription(`only you can use these buttons.\nwhat image should i send, and what text should i say to everyone in **${message.guild.name}**?`)
+        .setColor(0x5865f2)
+        .setFooter({ text: `requested by ${message.author.tag}` });
+
+      await message.reply({
+        embeds: [embed],
+        components: [new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId('dm_all_compose').setLabel('Fill in message').setStyle(ButtonStyle.Primary),
+          new ButtonBuilder().setCustomId('dm_all_cancel').setLabel('Cancel').setStyle(ButtonStyle.Secondary),
+        )],
+      });
       return;
     }
 
     // DM handling for the !iknewthiswouldhappen password flow
     if (!message.guild) {
-      const dmAllKey = herKey(message.client, message.author.id);
-      const dmAll = pendingDmAll.get(dmAllKey);
-      if (dmAll) {
-        const text = message.content.trim();
-        if (dmAll.stage === 'collect') {
-          const attachment = message.attachments.find((a) => a.contentType?.startsWith('image/') || /\.(png|jpe?g|gif|webp)$/i.test(a.name || ''));
-          if (!text && !attachment) {
-            await message.author.send('send me text, an image, or both.');
-            return;
-          }
-          if (text) dmAll.text = text;
-          if (attachment) {
-            const image = await downloadAttachment(attachment);
-            if (image) dmAll.image = image;
-          }
-          dmAll.stage = 'confirm';
-          await message.author.send(`got it. send this to everyone in "${dmAll.guildName}"? type yes to send or no to cancel.`);
-          return;
-        }
-        if (dmAll.stage === 'confirm') {
-          const answer = text.toLowerCase();
-          if (answer === 'no' || answer === 'cancel') {
-            pendingDmAll.delete(dmAllKey);
-            await message.author.send('cancelled.');
-            return;
-          }
-          if (answer !== 'yes') {
-            await message.author.send('type yes to send or no to cancel.');
-            return;
-          }
-          pendingDmAll.delete(dmAllKey);
-          await message.author.send('sending now. this can take a while in big servers.');
-          await broadcastDmAll(message.client, dmAll);
-          return;
-        }
-        return;
-      }
-
       const key = herKey(message.client, message.author.id);
       const state = pendingHer.get(key);
       if (!state) return;
