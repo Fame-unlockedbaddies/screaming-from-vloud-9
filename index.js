@@ -84,6 +84,28 @@ async function useCode(typed, discord) {
   };
 }
 
+// ---------- what went wrong, in plain words ----------
+function explain(message) {
+  const status = Number(/failed: (\d{3})/.exec(message)?.[1]);
+  const saving = message.startsWith("Saving");
+  if (status === 401) return "Roblox does not accept ROBLOX_API_KEY. It was copied wrong, turned off, or has expired. Paste the key into Render again, or make a new one.";
+  if (status === 403) return `ROBLOX_API_KEY is missing a permission. On the key, universe-datastores needs \`universe-datastores.objects:${saving ? "update" : "read"}\` for Unlocked Baddies (not \`versions:read\`).`;
+  if (status === 429) return "Roblox says there are too many requests. Wait a minute.";
+  if (status >= 500) return "Roblox is having problems. Try again later.";
+  return message.slice(0, 300);
+}
+
+// Looks up a code that cannot exist: "not found" means the key can read. Saving is only tested by a real /verify.
+async function checkRobloxKey() {
+  try {
+    const r = await web(`${API}/data-stores/${CODE_STORE}/entries/KEY-TEST`, { headers: robloxHeaders() });
+    if (r.ok || r.status === 404) return console.log("The Roblox key can read codes");
+    console.error("PROBLEM WITH THE ROBLOX KEY:", explain(`Reading the code failed: ${r.status} ${await r.text()}`), `(${r.status})`);
+  } catch (e) {
+    console.error("Could not check the Roblox key:", e.message);
+  }
+}
+
 // ---------- the logs channel ----------
 async function headshot(robloxId) {
   try {
@@ -224,7 +246,8 @@ async function onCommand(i) {
     await i.editReply(text);
   } catch (e) {
     console.error(e.message);
-    await i.editReply("Something went wrong. Please try again in a minute.").catch(() => {});
+    const owner = i.user.id === i.guild?.ownerId || i.user.id === env("OWNER_ID"); // only the owner sees the reason
+    await i.editReply(owner ? `Something went wrong. **Why (only you see this):** ${explain(e.message)}` : "Something went wrong. Please try again in a minute.").catch(() => {});
   }
 }
 
@@ -269,8 +292,9 @@ async function start() {
   client.on(Events.InteractionCreate, onCommand);
 
   for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => client.destroy().finally(() => process.exit(0)));
+  checkRobloxKey();
   await client.login(env("DISCORD_TOKEN"));
 }
 
-module.exports = { onCommand, instructions, useCode, tooMany, logLink, checkVariables };
+module.exports = { onCommand, checkRobloxKey, instructions, useCode, tooMany, logLink, checkVariables };
 if (require.main === module) start().catch((e) => { console.error("The bot could not start:", e.message); process.exit(1); });
