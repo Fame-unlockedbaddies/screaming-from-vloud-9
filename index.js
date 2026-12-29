@@ -1,4 +1,4 @@
-#// Verify bot for Unlocked Baddies
+// Verify bot for Unlocked Baddies
 // The owner uses /verify once. It posts a message with a Verify button in the verify channel. Players press it and type
 // the code from Link Account in the game. The bot writes their Discord onto that code, the game saves it in their data,
 // and the link is posted in your logs channel.
