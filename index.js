@@ -91,7 +91,7 @@ function explain(message) {
   const status = Number(/failed: (\d{3})/.exec(message)?.[1]);
   const saving = message.startsWith("Saving");
   if (status === 401) return "Roblox does not accept ROBLOX_API_KEY. It was copied wrong, turned off, or has expired. Paste the key into Render again, or make a new one.";
-  if (status === 403) return `ROBLOX_API_KEY is missing a permission. On the key, universe-datastores needs \`universe-datastores.objects:${saving ? "update" : "read"}\` for Unlocked Baddies (not \`versions:read\`).`;
+  if (status === 403) return `ROBLOX_API_KEY is missing a permission. On the key, universe-datastores needs ${saving ? "\`universe-datastores.objects:update\` and \`universe-datastores.control:create\`" : "\`universe-datastores.objects:read\` (not \`versions:read\`)"} for Unlocked Baddies.`;
   if (status === 429) return "Roblox says there are too many requests. Wait a minute.";
   if (status >= 500) return "Roblox is having problems. Try again later.";
   return message.slice(0, 300);
