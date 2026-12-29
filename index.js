@@ -1,5 +1,5 @@
 // Verify bot for Unlocked Baddies
-// Players type /link with the code from Link Account in the game. The bot writes their Discord onto that code,
+// Players type /verify in the verify channel with the code from Link Account in the game. The bot writes their Discord onto that code,
 // the game saves it in their data, and the link is posted in your logs channel.
 // Setup steps are in README.md. Secrets go in Render's Environment page (or .env on your own computer), never in here.
 const http = require("node:http");
@@ -9,6 +9,8 @@ const UNIVERSE_ID = env("UNIVERSE_ID") || "10774623686"; // Unlocked Baddies
 const CODE_STORE = "DiscordLinkCodes"; // keep these two the same as in LinkAccountService in the game
 const TOPIC = "DiscordLink";
 const API = `https://apis.roblox.com/cloud/v2/universes/${UNIVERSE_ID}`;
+const VERIFY_CHANNEL_ID = env("VERIFY_CHANNEL_ID") || "1587436226376499311"; // /verify only works in this channel
+const GAME_LINK = "https://www.roblox.com/games/104711031343806";
 const MAX_TRIES = 5; // codes one person can try...
 const TRY_WINDOW = 10 * 60 * 1000; // ...in this many milliseconds
 const PINK = 0xff5fc8;
@@ -125,12 +127,110 @@ function checkVariables() {
   const missing = ["DISCORD_TOKEN", "GUILD_ID", "ROBLOX_API_KEY", "LINK_LOG_WEBHOOK_URL"].filter((name) => !env(name));
   if (missing.length) throw new Error(`These variables are missing: ${missing.join(", ")}`);
   if (!/^\d{15,21}$/.test(env("GUILD_ID"))) throw new Error("GUILD_ID should be only numbers (right click your server > Copy Server ID)");
+  if (!/^\d{15,21}$/.test(VERIFY_CHANNEL_ID)) throw new Error("VERIFY_CHANNEL_ID should be only numbers");
   if (!/^https:\/\/([a-z]+\.)?discord(app)?\.com\/api\/(v\d+\/)?webhooks\/\d+\/[\w-]+$/.test(env("LINK_LOG_WEBHOOK_URL"))) throw new Error("LINK_LOG_WEBHOOK_URL does not look like a Discord webhook link");
+}
+
+// ---------- /instruct: the how-to message ----------
+// Everything it says is here, so change the words here.
+function instructions() {
+  return {
+    allowed_mentions: { parse: [] },
+    embeds: [{
+      title: "Verify your account",
+      description: "Link your Discord to your Roblox account in **Unlocked Baddies**. It takes less than a minute.",
+      color: PINK,
+      fields: [
+        {
+          name: "How to verify",
+          value: [
+            `**1.** Join [Unlocked Baddies](${GAME_LINK}) on Roblox.`,
+            "**2.** Press **Link Account** at the top of your screen to see your code.",
+            `**3.** Come back to <#${VERIFY_CHANNEL_ID}> and type \`/verify\` with your code, like \`ABCD-EFGH\`.`,
+            "**4.** Wait for the bot to say you are linked. Only you can see its answer.",
+          ].join("\n"),
+        },
+        {
+          name: "Why link your account?",
+          value: [
+            "• Shows staff this account is really yours",
+            "• Helps staff if your data goes missing",
+            "• Once you link, nobody else can link to it",
+          ].join("\n"),
+        },
+        {
+          name: "How your data is used",
+          value: "We save your Discord ID and username, the Roblox account you linked it to, and the date you linked. Staff use this to check an account is yours. Linking does not change your items, cash or stats.",
+        },
+        {
+          name: "Keep your code private",
+          value: "Never post your code in chat or give it to anyone, even if they say they are staff. It works once and runs out after 30 minutes. We will never ask for your password.",
+        },
+        {
+          name: "Need help?",
+          value: "If your code was used by someone else, or you want your link removed, please make a ticket.",
+        },
+      ],
+      footer: { text: "Unlocked Baddies" },
+    }],
+    components: [{ type: 1, components: [{ type: 2, style: 5, label: "Play Unlocked Baddies", url: GAME_LINK }] }],
+  };
+}
+
+// The game's first thumbnail, or nothing if Roblox does not answer.
+async function gameBanner() {
+  try {
+    const r = await web(`https://thumbnails.roblox.com/v1/games/multiget/thumbnails?universeIds=${UNIVERSE_ID}&countPerUniverse=1&defaults=true&size=768x432&format=Png`);
+    const url = r.ok && (await r.json()).data?.[0]?.thumbnails?.[0]?.imageUrl;
+    const picture = url && (await web(url));
+    return picture && picture.ok ? Buffer.from(await picture.arrayBuffer()) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function onInstruct(i) {
+  if (i.user.id !== i.guild?.ownerId && i.user.id !== env("OWNER_ID")) return await i.editReply("Only the owner can use this.");
+  const channel = await i.client.channels.fetch(VERIFY_CHANNEL_ID).catch(() => null);
+  const can = channel && channel.permissionsFor(i.client.user);
+  const missing = ["ViewChannel", "SendMessages", "EmbedLinks"].filter((name) => !can?.has(name));
+  if (missing.length) return await i.editReply(`I can't post in <#${VERIFY_CHANNEL_ID}>. Give me **View Channel**, **Send Messages** and **Embed Links** there, then try again.`);
+  const message = instructions();
+  const banner = can.has("AttachFiles") && (await gameBanner());
+  if (banner) {
+    message.files = [{ attachment: banner, name: "banner.png" }];
+    message.embeds[0].image = { url: "attachment://banner.png" };
+  }
+  await channel.send(message);
+  await i.editReply(`Posted in <#${VERIFY_CHANNEL_ID}>.${banner ? "" : " It has no banner picture, because I need **Attach Files** there or Roblox did not answer."}`);
+}
+
+async function onCommand(i) {
+  if (!i.isChatInputCommand() || !["verify", "instruct"].includes(i.commandName)) return;
+  try {
+    await i.deferReply({ flags: 64 }); // 64 = only they can see the answer
+  } catch (e) {
+    return console.error("Could not answer in time:", e.message);
+  }
+  try {
+    if (i.commandName === "instruct") return await onInstruct(i);
+    if (i.channelId !== VERIFY_CHANNEL_ID) return await i.editReply(`You can only use this in <#${VERIFY_CHANNEL_ID}>.`);
+    if (tooMany(i.user.id)) return await i.editReply("Too many tries. Wait 10 minutes and try again.");
+    const { text, linked } = await useCode(i.options.getString("code"), i.user);
+    if (linked) {
+      console.log(`Linked Roblox ${linked.robloxId} to Discord ${i.user.id}`);
+      logLink(linked, i.user).catch((e) => console.error("Logging the link failed:", e.message)); // the link itself still counts
+    }
+    await i.editReply(text);
+  } catch (e) {
+    console.error(e.message);
+    await i.editReply("Something went wrong. Please try again in a minute.").catch(() => {});
+  }
 }
 
 async function start() {
   checkVariables();
-  const { Client, Events, GatewayIntentBits, InteractionContextType, MessageFlags, SlashCommandBuilder } = require("discord.js");
+  const { Client, Events, GatewayIntentBits, InteractionContextType, SlashCommandBuilder } = require("discord.js");
   const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
   // Render's web services need something that answers on PORT. It only says if the bot is online.
@@ -144,44 +244,33 @@ async function start() {
   client.once(Events.ClientReady, async () => {
     try {
       const command = new SlashCommandBuilder()
-        .setName("link")
+        .setName("verify")
         .setDescription("Link your Roblox account to your Discord")
         .setContexts(InteractionContextType.Guild)
         .addStringOption((o) => o.setName("code").setDescription("The code from Link Account in the game").setRequired(true).setMaxLength(20));
+      const instruct = new SlashCommandBuilder()
+        .setName("instruct")
+        .setDescription("Owner only: post how to verify in the verify channel")
+        .setContexts(InteractionContextType.Guild)
+        .setDefaultMemberPermissions(0); // hides it from everyone who is not an admin
       const guild = await client.guilds.fetch(env("GUILD_ID"));
       await guild.commands.create(command);
-      console.log(`${client.user.tag} is online and /link is ready in ${guild.name}`);
+      await guild.commands.create(instruct);
+      const old = (await guild.commands.fetch()).find((c) => c.name === "link" && c.applicationId === client.user.id);
+      if (old) await old.delete(); // it used to be called /link
+      console.log(`${client.user.tag} is online and /verify and /instruct are ready in ${guild.name}`);
     } catch (e) {
-      console.error("Could not add /link. Is the bot in your server, and is GUILD_ID right?", e.message);
+      console.error("Could not add the commands. Is the bot in your server, and is GUILD_ID right?", e.message);
       process.exit(1);
     }
   });
   client.on(Events.Error, (e) => console.error("Discord connection problem:", e.message));
 
-  client.on(Events.InteractionCreate, async (i) => {
-    if (!i.isChatInputCommand() || i.commandName !== "link") return;
-    try {
-      await i.deferReply({ flags: MessageFlags.Ephemeral }); // only they can see the answer
-    } catch (e) {
-      return console.error("Could not answer in time:", e.message);
-    }
-    try {
-      if (tooMany(i.user.id)) return await i.editReply("Too many tries. Wait 10 minutes and try again.");
-      const { text, linked } = await useCode(i.options.getString("code"), i.user);
-      if (linked) {
-        console.log(`Linked Roblox ${linked.robloxId} to Discord ${i.user.id}`);
-        logLink(linked, i.user).catch((e) => console.error("Logging the link failed:", e.message)); // the link itself still counts
-      }
-      await i.editReply(text);
-    } catch (e) {
-      console.error(e.message);
-      await i.editReply("Something went wrong. Please try again in a minute.").catch(() => {});
-    }
-  });
+  client.on(Events.InteractionCreate, onCommand);
 
   for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => client.destroy().finally(() => process.exit(0)));
   await client.login(env("DISCORD_TOKEN"));
 }
 
-module.exports = { useCode, tooMany, logLink, checkVariables };
+module.exports = { onCommand, instructions, useCode, tooMany, logLink, checkVariables };
 if (require.main === module) start().catch((e) => { console.error("The bot could not start:", e.message); process.exit(1); });
