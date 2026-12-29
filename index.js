@@ -1,6 +1,7 @@
 // Verify bot for Unlocked Baddies
-// Players type /verify in the verify channel with the code from Link Account in the game. The bot writes their Discord onto that code,
-// the game saves it in their data, and the link is posted in your logs channel.
+// The owner uses /verify once. It posts a message with a Verify button in the verify channel. Players press it and type
+// the code from Link Account in the game. The bot writes their Discord onto that code, the game saves it in their data,
+// and the link is posted in your logs channel.
 // Setup steps are in README.md. Secrets go in Render's Environment page (or .env on your own computer), never in here.
 const http = require("node:http");
 
@@ -9,8 +10,9 @@ const UNIVERSE_ID = env("UNIVERSE_ID") || "10774623686"; // Unlocked Baddies
 const CODE_STORE = "DiscordLinkCodes"; // keep these two the same as in LinkAccountService in the game
 const TOPIC = "DiscordLink";
 const API = `https://apis.roblox.com/cloud/v2/universes/${UNIVERSE_ID}`;
-const VERIFY_CHANNEL_ID = env("VERIFY_CHANNEL_ID") || "1587436226376499311"; // /verify only works in this channel
+const VERIFY_CHANNEL_ID = env("VERIFY_CHANNEL_ID") || "1587436226376499311"; // where the message with the button goes
 const GAME_LINK = "https://www.roblox.com/games/104711031343806";
+const BUTTON = "verify-button", FORM = "verify-form"; // changing these breaks buttons that are already posted
 const MAX_TRIES = 5; // codes one person can try...
 const TRY_WINDOW = 10 * 60 * 1000; // ...in this many milliseconds
 const PINK = 0xff5fc8;
@@ -95,7 +97,7 @@ function explain(message) {
   return message.slice(0, 300);
 }
 
-// Looks up a code that cannot exist: "not found" means the key can read. Saving is only tested by a real /verify.
+// Looks up a code that cannot exist: "not found" means the key can read. Saving is only tested when someone really links.
 async function checkRobloxKey() {
   try {
     const r = await web(`${API}/data-stores/${CODE_STORE}/entries/KEY-TEST`, { headers: robloxHeaders() });
@@ -153,9 +155,9 @@ function checkVariables() {
   if (!/^https:\/\/([a-z]+\.)?discord(app)?\.com\/api\/(v\d+\/)?webhooks\/\d+\/[\w-]+$/.test(env("LINK_LOG_WEBHOOK_URL"))) throw new Error("LINK_LOG_WEBHOOK_URL does not look like a Discord webhook link");
 }
 
-// ---------- /instruct: the how-to message ----------
+// ---------- the message with the Verify button ----------
 // Everything it says is here, so change the words here.
-function instructions() {
+function panel() {
   return {
     allowed_mentions: { parse: [] },
     embeds: [{
@@ -168,7 +170,7 @@ function instructions() {
           value: [
             `**1.** Join [Unlocked Baddies](${GAME_LINK}) on Roblox.`,
             "**2.** Press **Link Account** at the top of your screen to see your code.",
-            `**3.** Come back to <#${VERIFY_CHANNEL_ID}> and type \`/verify\` with your code, like \`ABCD-EFGH\`.`,
+            "**3.** Come back here, press **Verify** below and type your code, like `ABCD-EFGH`.",
             "**4.** Wait for the bot to say you are linked. Only you can see its answer.",
           ].join("\n"),
         },
@@ -195,9 +197,22 @@ function instructions() {
       ],
       footer: { text: "Unlocked Baddies" },
     }],
-    components: [{ type: 1, components: [{ type: 2, style: 5, label: "Play Unlocked Baddies", url: GAME_LINK }] }],
+    components: [{ type: 1, components: [
+      { type: 2, style: 3, label: "Verify", custom_id: BUTTON },
+      { type: 2, style: 5, label: "Play Unlocked Baddies", url: GAME_LINK },
+    ] }],
   };
 }
+
+// What opens when someone presses Verify.
+const form = () => ({
+  custom_id: FORM,
+  title: "Verify your account",
+  components: [{ type: 1, components: [{
+    type: 4, custom_id: "code", style: 1, label: "Your code from Link Account in the game",
+    placeholder: "ABCD-EFGH", min_length: 8, max_length: 20, required: true,
+  }] }],
+});
 
 // The game's first thumbnail, or nothing if Roblox does not answer.
 async function gameBanner() {
@@ -211,13 +226,13 @@ async function gameBanner() {
   }
 }
 
-async function onInstruct(i) {
+async function postPanel(i) {
   if (i.user.id !== i.guild?.ownerId && i.user.id !== env("OWNER_ID")) return await i.editReply("Only the owner can use this.");
   const channel = await i.client.channels.fetch(VERIFY_CHANNEL_ID).catch(() => null);
   const can = channel && channel.permissionsFor(i.client.user);
   const missing = ["ViewChannel", "SendMessages", "EmbedLinks"].filter((name) => !can?.has(name));
   if (missing.length) return await i.editReply(`I can't post in <#${VERIFY_CHANNEL_ID}>. Give me **View Channel**, **Send Messages** and **Embed Links** there, then try again.`);
-  const message = instructions();
+  const message = panel();
   const banner = can.has("AttachFiles") && (await gameBanner());
   if (banner) {
     message.files = [{ attachment: banner, name: "banner.png" }];
@@ -227,23 +242,31 @@ async function onInstruct(i) {
   await i.editReply(`Posted in <#${VERIFY_CHANNEL_ID}>.${banner ? "" : " It has no banner picture, because I need **Attach Files** there or Roblox did not answer."}`);
 }
 
-async function onCommand(i) {
-  if (!i.isChatInputCommand() || !["verify", "instruct"].includes(i.commandName)) return;
+async function submitCode(i) {
+  if (tooMany(i.user.id)) return await i.editReply("Too many tries. Wait 10 minutes and try again.");
+  const { text, linked } = await useCode(i.fields.getTextInputValue("code"), i.user);
+  if (linked) {
+    console.log(`Linked Roblox ${linked.robloxId} to Discord ${i.user.id}`);
+    logLink(linked, i.user).catch((e) => console.error("Logging the link failed:", e.message)); // the link itself still counts
+  }
+  await i.editReply(text);
+}
+
+async function onInteraction(i) {
+  try {
+    if (i.isButton() && i.customId === BUTTON) return await i.showModal(form());
+  } catch (e) {
+    return console.error("Could not open the form:", e.message);
+  }
+  const action = i.isChatInputCommand() && i.commandName === "verify" ? postPanel : i.isModalSubmit() && i.customId === FORM ? submitCode : null;
+  if (!action) return;
   try {
     await i.deferReply({ flags: 64 }); // 64 = only they can see the answer
   } catch (e) {
     return console.error("Could not answer in time:", e.message);
   }
   try {
-    if (i.commandName === "instruct") return await onInstruct(i);
-    if (i.channelId !== VERIFY_CHANNEL_ID) return await i.editReply(`You can only use this in <#${VERIFY_CHANNEL_ID}>.`);
-    if (tooMany(i.user.id)) return await i.editReply("Too many tries. Wait 10 minutes and try again.");
-    const { text, linked } = await useCode(i.options.getString("code"), i.user);
-    if (linked) {
-      console.log(`Linked Roblox ${linked.robloxId} to Discord ${i.user.id}`);
-      logLink(linked, i.user).catch((e) => console.error("Logging the link failed:", e.message)); // the link itself still counts
-    }
-    await i.editReply(text);
+    await action(i);
   } catch (e) {
     console.error(e.message);
     const owner = i.user.id === i.guild?.ownerId || i.user.id === env("OWNER_ID"); // only the owner sees the reason
@@ -268,33 +291,28 @@ async function start() {
     try {
       const command = new SlashCommandBuilder()
         .setName("verify")
-        .setDescription("Link your Roblox account to your Discord")
-        .setContexts(InteractionContextType.Guild)
-        .addStringOption((o) => o.setName("code").setDescription("The code from Link Account in the game").setRequired(true).setMaxLength(20));
-      const instruct = new SlashCommandBuilder()
-        .setName("instruct")
-        .setDescription("Owner only: post how to verify in the verify channel")
+        .setDescription("Owner only: post the message with the Verify button")
         .setContexts(InteractionContextType.Guild)
         .setDefaultMemberPermissions(0); // hides it from everyone who is not an admin
       const guild = await client.guilds.fetch(env("GUILD_ID"));
       await guild.commands.create(command);
-      await guild.commands.create(instruct);
-      const old = (await guild.commands.fetch()).find((c) => c.name === "link" && c.applicationId === client.user.id);
-      if (old) await old.delete(); // it used to be called /link
-      console.log(`${client.user.tag} is online and /verify and /instruct are ready in ${guild.name}`);
+      for (const old of (await guild.commands.fetch()).values()) { // commands this bot used to have
+        if (["link", "instruct"].includes(old.name) && old.applicationId === client.user.id) await old.delete();
+      }
+      console.log(`${client.user.tag} is online and /verify is ready in ${guild.name}`);
     } catch (e) {
-      console.error("Could not add the commands. Is the bot in your server, and is GUILD_ID right?", e.message);
+      console.error("Could not add /verify. Is the bot in your server, and is GUILD_ID right?", e.message);
       process.exit(1);
     }
   });
   client.on(Events.Error, (e) => console.error("Discord connection problem:", e.message));
 
-  client.on(Events.InteractionCreate, onCommand);
+  client.on(Events.InteractionCreate, onInteraction);
 
   for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => client.destroy().finally(() => process.exit(0)));
   checkRobloxKey();
   await client.login(env("DISCORD_TOKEN"));
 }
 
-module.exports = { onCommand, checkRobloxKey, instructions, useCode, tooMany, logLink, checkVariables };
+module.exports = { onInteraction, checkRobloxKey, panel, form, useCode, tooMany, logLink, checkVariables };
 if (require.main === module) start().catch((e) => { console.error("The bot could not start:", e.message); process.exit(1); });
