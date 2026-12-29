@@ -1,4 +1,4 @@
-// Verify bot for Unlocked Baddies
+#// Verify bot for Unlocked Baddies
 // The owner uses /verify once. It posts a message with a Verify button in the verify channel. Players press it and type
 // the code from Link Account in the game. The bot writes their Discord onto that code, the game saves it in their data,
 // and the link is posted in your logs channel.
@@ -11,6 +11,8 @@ const CODE_STORE = "DiscordLinkCodes"; // keep these two the same as in LinkAcco
 const TOPIC = "DiscordLink";
 const API = `https://apis.roblox.com/cloud/v2/universes/${UNIVERSE_ID}`;
 const VERIFY_CHANNEL_ID = env("VERIFY_CHANNEL_ID") || "1587436226376499311"; // where the message with the button goes
+const ROLE_ID = env("LINKED_ROLE_ID") || "1587453787616841748"; // everyone who is linked gets this role
+const LINKS_STORE = "DiscordLinks"; // the bot's own list of who is linked, one entry per Discord ID
 const GAME_LINK = "https://www.roblox.com/games/104711031343806";
 const BUTTON = "verify-button", FORM = "verify-form"; // changing these breaks buttons that are already posted
 const MAX_TRIES = 5; // codes one person can try...
@@ -46,7 +48,8 @@ async function useCode(typed, discord) {
   const value = entry.value;
   if (!value || !value.UserId) return { text: WRONG };
   if (value.Discord) {
-    return { text: value.Discord.Id === discord.id ? "You already used this code. Go back in the game to see it linked." : USED };
+    if (value.Discord.Id !== discord.id) return { text: USED };
+    return { text: "You are already linked with this code. Go back in the game to see it.", already: { robloxId: String(value.UserId), robloxName: String(value.UserName) } };
   }
   if (Date.now() / 1000 > value.Expires) return { text: "That code has run out. Open **Link Account** in the game to get a new one." };
 
@@ -86,11 +89,100 @@ async function useCode(typed, discord) {
   };
 }
 
+// ---------- the role for linked people ----------
+async function rememberLink(discordId, linked) {
+  const r = await web(`${API}/data-stores/${LINKS_STORE}/entries/${discordId}?allowMissing=true`, {
+    method: "PATCH",
+    headers: robloxHeaders(),
+    body: JSON.stringify({ value: { RobloxId: linked.robloxId, RobloxName: linked.robloxName }, users: linked.robloxId ? [`users/${linked.robloxId}`] : [] }),
+  });
+  if (!r.ok) throw new Error(`Saving to the list of linked people failed: ${r.status} ${await r.text()}`);
+}
+
+async function listEntries(store) {
+  const ids = [];
+  let page = "";
+  do {
+    const r = await web(`${API}/data-stores/${store}/entries?maxPageSize=100${page && `&pageToken=${encodeURIComponent(page)}`}`, { headers: robloxHeaders() });
+    if (r.status === 404) return ids; // nothing has been saved there yet
+    if (!r.ok) throw new Error(`Listing who is linked failed: ${r.status} ${await r.text()}`);
+    const body = await r.json();
+    for (const e of body.dataStoreEntries || []) ids.push(e.id || e.path.split("/").pop());
+    page = body.nextPageToken || "";
+  } while (page);
+  return ids;
+}
+
+// What stops the bot giving the role, or nothing if it can.
+async function roleProblem(guild) {
+  const role = await guild.roles.fetch(ROLE_ID).catch(() => null);
+  if (!role) return `I can't find the role ${ROLE_ID} in this server.`;
+  const me = await guild.members.fetchMe();
+  if (!me.permissions.has("ManageRoles")) return "I need the **Manage Roles** permission to give the linked role.";
+  if (me.roles.highest.comparePositionTo(role) <= 0) return `Move my role above **${role.name}** in Server Settings > Roles, or I can't give it.`;
+}
+
+// true if they got it now, false if they already had it or are not in the server
+async function giveRole(guild, discordId) {
+  const member = await guild.members.fetch({ user: discordId, force: true }).catch((e) => {
+    if (e.code === 10007 || e.code === 10013) return null; // not in the server
+    throw e;
+  });
+  if (!member || member.roles.cache.has(ROLE_ID)) return false;
+  await member.roles.add(ROLE_ID, "Linked their Roblox account");
+  return true;
+}
+
+// People who linked before the bot kept a list: find them once from the used codes.
+async function addOlderLinks(known) {
+  if (known.has("OLDER-LINKS-ADDED")) return;
+  for (const id of await listEntries(CODE_STORE)) {
+    const r = await web(`${API}/data-stores/${CODE_STORE}/entries/${encodeURIComponent(id)}`, { headers: robloxHeaders() });
+    if (r.status !== 404 && !r.ok) throw new Error(`Reading the code failed: ${r.status} ${await r.text()}`);
+    const value = r.ok && (await r.json()).value;
+    if (value?.Discord?.Id && !known.has(value.Discord.Id)) {
+      await rememberLink(value.Discord.Id, { robloxId: String(value.UserId), robloxName: String(value.UserName) });
+      known.add(value.Discord.Id);
+    }
+    await pause(250); // the game shares these limits, so go slowly
+  }
+  await rememberLink("OLDER-LINKS-ADDED", { robloxId: "", robloxName: "" });
+}
+
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+let sweeping = false;
+async function giveMissingRoles(guild) {
+  if (sweeping) return;
+  sweeping = true;
+  try {
+    const problem = await roleProblem(guild);
+    if (problem) return console.error("PROBLEM WITH THE LINKED ROLE:", problem);
+    const known = new Set(await listEntries(LINKS_STORE));
+    await addOlderLinks(known);
+    let given = 0;
+    for (const id of known) {
+      if (!/^\d+$/.test(id)) continue;
+      try {
+        if (await giveRole(guild, id)) given++;
+      } catch (e) {
+        console.error(`Could not give ${id} the role:`, e.message);
+      }
+      await pause(250);
+    }
+    console.log(`Checked everyone who is linked, ${given} got the role now`);
+  } catch (e) {
+    console.error("Could not check who is missing the role:", explain(e.message));
+  } finally {
+    sweeping = false;
+  }
+}
+
 // ---------- what went wrong, in plain words ----------
 function explain(message) {
   const status = Number(/failed: (\d{3})/.exec(message)?.[1]);
   const saving = message.startsWith("Saving");
   if (status === 401) return "Roblox does not accept ROBLOX_API_KEY. It was copied wrong, turned off, or has expired. Paste the key into Render again, or make a new one.";
+  if (status === 403 && message.startsWith("Listing")) return "ROBLOX_API_KEY is missing a permission. On the key, universe-datastores needs `universe-datastores.objects:list` for Unlocked Baddies.";
   if (status === 403) return `ROBLOX_API_KEY is missing a permission. On the key, universe-datastores needs ${saving ? "\`universe-datastores.objects:update\` and \`universe-datastores.control:create\`" : "\`universe-datastores.objects:read\` (not \`versions:read\`)"} for Unlocked Baddies.`;
   if (status === 429) return "Roblox says there are too many requests. Wait a minute.";
   if (status >= 500) return "Roblox is having problems. Try again later.";
@@ -180,6 +272,7 @@ function panel() {
             "• Shows staff this account is really yours",
             "• Helps staff if your data goes missing",
             "• Once you link, nobody else can link to it",
+            `• You get the <@&${ROLE_ID}> role in this server`,
           ].join("\n"),
         },
         {
@@ -239,17 +332,29 @@ async function postPanel(i) {
     message.embeds[0].image = { url: "attachment://banner.png" };
   }
   await channel.send(message);
-  await i.editReply(`Posted in <#${VERIFY_CHANNEL_ID}>.${banner ? "" : " It has no banner picture, because I need **Attach Files** there or Roblox did not answer."}`);
+  const problem = await roleProblem(i.guild);
+  await i.editReply(`Posted in <#${VERIFY_CHANNEL_ID}>.${banner ? "" : " It has no banner picture, because I need **Attach Files** there or Roblox did not answer."}${problem ? ` **Role problem:** ${problem}` : ""}`);
+  giveMissingRoles(i.guild);
 }
 
 async function submitCode(i) {
   if (tooMany(i.user.id)) return await i.editReply("Too many tries. Wait 10 minutes and try again.");
-  const { text, linked } = await useCode(i.fields.getTextInputValue("code"), i.user);
+  const { text, linked, already } = await useCode(i.fields.getTextInputValue("code"), i.user);
+  let extra = "";
+  if (linked || already) { // the link itself still counts if any of this fails
+    await rememberLink(i.user.id, linked || already).catch((e) => console.error(explain(e.message)));
+    try {
+      if (await giveRole(i.guild, i.user.id)) extra = `\nYou also got the <@&${ROLE_ID}> role.`;
+    } catch (e) {
+      console.error("Could not give the role:", (await roleProblem(i.guild).catch(() => null)) || e.message);
+      extra = "\nI couldn't give you your role yet. You will get it once staff fix it.";
+    }
+  }
   if (linked) {
     console.log(`Linked Roblox ${linked.robloxId} to Discord ${i.user.id}`);
     logLink(linked, i.user).catch((e) => console.error("Logging the link failed:", e.message)); // the link itself still counts
   }
-  await i.editReply(text);
+  await i.editReply(text + extra);
 }
 
 async function onInteraction(i) {
@@ -300,6 +405,8 @@ async function start() {
         if (["link", "instruct"].includes(old.name) && old.applicationId === client.user.id) await old.delete();
       }
       console.log(`${client.user.tag} is online and /verify is ready in ${guild.name}`);
+      giveMissingRoles(guild);
+      setInterval(() => giveMissingRoles(guild), 60 * 60 * 1000); // also catches people who left and came back
     } catch (e) {
       console.error("Could not add /verify. Is the bot in your server, and is GUILD_ID right?", e.message);
       process.exit(1);
@@ -314,5 +421,5 @@ async function start() {
   await client.login(env("DISCORD_TOKEN"));
 }
 
-module.exports = { onInteraction, checkRobloxKey, panel, form, useCode, tooMany, logLink, checkVariables };
+module.exports = { giveMissingRoles, onInteraction, checkRobloxKey, panel, form, useCode, tooMany, logLink, checkVariables };
 if (require.main === module) start().catch((e) => { console.error("The bot could not start:", e.message); process.exit(1); });
