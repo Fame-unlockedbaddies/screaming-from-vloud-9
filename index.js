@@ -3,6 +3,7 @@
 // the code from Link Account in the game. The bot writes their Discord onto that code, the game saves it in their data,
 // and the link is posted in your logs channel.
 // Players can also press Unlink Account in the game. The bot sees that, takes the role away and posts who unlinked in the logs channel.
+// Tickets: the owner uses /config to set them up. The bot needs Manage Channels and Manage Roles for that.
 // Setup steps are in README.md. Secrets go in Render's Environment page (or .env on your own computer), never in here.
 const http = require("node:http");
 
@@ -352,6 +353,434 @@ async function checkUnlinks(guild) {
   }
 }
 
+// ---------- tickets ----------
+// The owner uses /config to design the tickets message, pick the ticket types, and pick who can answer them.
+// Everything picked there is saved in Roblox, next to the links, so it is still there after Render restarts the bot.
+// Who made a ticket and what type it is are in the channel's topic, so old tickets keep working too.
+const TICKET_STORE = "DiscordTickets", TICKET_KEY = "Config";
+const TICKET_RIGHTS = ["ViewChannel", "SendMessages", "ReadMessageHistory", "AttachFiles", "EmbedLinks"]; // what people get inside a ticket
+const MAX_TYPES = 20;
+const COLORS = { Pink: PINK, Red: 0xff4d4d, Orange: 0xff9f43, Gold: 0xf1c40f, Green: 0x57f287, Blue: 0x3498db, Purple: 0x9b59b6, White: 0xffffff, Black: 0x1e1f22 };
+
+// The ready-made types. They can all be changed in /config. {user} turns into the person who made the ticket.
+const preset = (key, name, about, message, on = true) => ({ key, name, about, message, on, roles: [], categoryId: "" });
+const ticketDefaults = () => ({
+  embed: {
+    title: "Tickets",
+    description: "Need help from the team? Press the button below and pick what it is about. The bot makes a private channel that only you and staff can see.",
+    footer: "Unlocked Baddies", color: PINK, image: "", thumbnail: "", button: "Claim Ticket",
+  },
+  roles: [], // these roles can see and type in every ticket
+  ping: true,
+  channelId: "", messageId: "",
+  types: [
+    preset("creator", "Content Creator", "Apply for content creator or ask about it", "Hi {user}, thanks for your interest in being a content creator. Please send:\n\n**1.** Your Roblox username\n**2.** Links to your channels\n**3.** Your followers and average views\n**4.** How often you post"),
+    preset("exploit", "Exploit", "Report someone who is exploiting", "Hi {user}, thanks for reporting this. Please send:\n\n**1.** The exploiter's Roblox username\n**2.** What they were doing\n**3.** When it happened\n**4.** A video or screenshots"),
+    preset("staff", "Staff", "Apply for staff or talk to the staff team", "Hi {user}, if you want to apply for staff, please send:\n\n**1.** Your Roblox username and timezone\n**2.** Any staff experience you have\n**3.** How active you can be\n**4.** Why you want to join the team\n\nIf it is about something else, tell us what you need."),
+    preset("moderation", "Moderation", "Report a member or appeal a punishment", "Hi {user}, tell us if this is a **report** or an **appeal**, then send:\n\n**1.** Who it is about\n**2.** What happened, and when\n**3.** Any proof you have"),
+    preset("data", "Missing Data", "Items, cash or stats went missing in the game", "Hi {user}, sorry about that. Please send:\n\n**1.** Your Roblox username\n**2.** What is missing\n**3.** When you last had it\n**4.** Any screenshots or videos\n\nStaff will never ask for your password."),
+    preset("linking", "Account Linking", "Help with /verify and linking your account", "Hi {user}, please send your Roblox username and tell us what goes wrong when you link your account.\n\nDo not post your link code or your password here."),
+    preset("support", "General Support", "Anything else", "Hi {user}, tell us what you need help with and staff will answer as soon as they can."),
+    preset("bug", "Bug Report", "Something in the game is broken", "Hi {user}, please send:\n\n**1.** What is broken\n**2.** How to make it happen\n**3.** Your device\n**4.** A video or screenshot", false),
+    preset("purchase", "Purchase Help", "You bought something and did not get it", "Hi {user}, please send:\n\n**1.** Your Roblox username\n**2.** What you bought, and when\n**3.** A screenshot of the purchase from your Roblox transactions page", false),
+  ],
+});
+
+// ----- saving -----
+let ticketsNow = null, ticketsLoading = null, ticketsQueue = Promise.resolve();
+const ticketsUrl = `${API}/data-stores/${TICKET_STORE}/entries/${TICKET_KEY}`;
+
+function ticketConfig() {
+  if (ticketsNow) return Promise.resolve(ticketsNow);
+  ticketsLoading ??= (async () => {
+    const r = await web(ticketsUrl, { headers: robloxHeaders() });
+    if (r.status !== 404 && !r.ok) throw new Error(`Reading the ticket settings failed: ${r.status} ${await r.text()}`);
+    const saved = (r.ok && (await r.json()).value) || {}; // 404 means nothing has been changed yet
+    const start = ticketDefaults(), types = Array.isArray(saved.types) ? saved.types : [];
+    const missing = start.types.filter((t) => !types.some((s) => s.key === t.key));
+    return (ticketsNow = {
+      ...start, ...saved,
+      roles: Array.isArray(saved.roles) ? saved.roles : [],
+      embed: { ...start.embed, ...saved.embed },
+      types: [...types.map((t) => ({ ...t, roles: Array.isArray(t.roles) ? t.roles : [] })), ...missing],
+    });
+  })().finally(() => { ticketsLoading = null; });
+  return ticketsLoading;
+}
+
+// Changes are saved one after the other, and only count once Roblox has them.
+function changeTickets(change) {
+  const run = ticketsQueue.catch(() => {}).then(async () => {
+    const next = structuredClone(await ticketConfig());
+    change(next);
+    const r = await web(`${ticketsUrl}?allowMissing=true`, { method: "PATCH", headers: robloxHeaders(), body: JSON.stringify({ value: next }) });
+    if (!r.ok) throw new Error(`Saving the ticket settings failed: ${r.status} ${await r.text()}`);
+    return (ticketsNow = next);
+  });
+  ticketsQueue = run;
+  return run;
+}
+
+// ----- small helpers -----
+const isOwner = (i) => i.user.id === i.guild?.ownerId || i.user.id === env("OWNER_ID");
+const row = (...components) => ({ type: 1, components });
+const button = (custom_id, label, style = 2) => ({ type: 2, style, label, custom_id });
+const textBox = (custom_id, label, value, max_length, long = false, required = true) => row({ type: 4, custom_id, label, style: long ? 2 : 1, max_length, required, ...(value ? { value } : {}) });
+const realRoles = (guild, ids) => [...new Set(ids)].filter((id) => id !== guild.id && guild.roles.cache.has(id));
+const typeOf = (cfg, key) => cfg.types.find((t) => t.key === key);
+
+// The channel, or nothing if it was deleted. Any other problem is an error, so the bot never makes a second one by accident.
+const findChannel = async (guild, id) => id ? guild.channels.fetch(id).catch((e) => {
+  if (e.code === 10003) return null;
+  throw e;
+}) : null;
+
+function explainTicket(e) {
+  if (e.code === 50013 || e.code === 50001) return "Discord says I don't have permission. I need **Manage Channels** and **Manage Roles** in Server Settings > Roles, and I must be able to see the category the ticket goes in.";
+  if (e.code === 30013) return "This server has the most channels Discord allows (500). Delete some old tickets.";
+  return explain(String(e.message));
+}
+
+async function ticketProblem(guild) {
+  const me = await guild.members.fetchMe();
+  const names = { ManageChannels: "Manage Channels", ManageRoles: "Manage Roles", ViewChannel: "View Channels", SendMessages: "Send Messages", ReadMessageHistory: "Read Message History", AttachFiles: "Attach Files", EmbedLinks: "Embed Links" };
+  const missing = Object.keys(names).filter((name) => !me.permissions.has(name)).map((name) => `**${names[name]}**`);
+  if (missing.length) return `My role needs ${missing.join(", ")} in Server Settings > Roles.`;
+}
+
+// ----- what people see -----
+function ticketPanel(cfg) {
+  const { embed } = cfg, on = cfg.types.filter((t) => t.on);
+  return {
+    embeds: [{
+      title: embed.title, description: embed.description, color: embed.color,
+      fields: on.length ? [{ name: "What you can make a ticket for", value: on.map((t) => `**${t.name}**${t.about ? `: ${t.about}` : ""}`).join("\n").slice(0, 1024) }] : [],
+      image: embed.image ? { url: embed.image } : undefined,
+      thumbnail: embed.thumbnail ? { url: embed.thumbnail } : undefined,
+      footer: embed.footer ? { text: embed.footer } : undefined,
+    }],
+    components: [row(button("tk:claim", embed.button, 3))],
+  };
+}
+
+const ticketWelcome = (cfg, type, userId) => ({
+  title: `${type.name} Ticket`, color: cfg.embed.color,
+  description: type.message.replaceAll("{user}", `<@${userId}>`),
+  footer: cfg.embed.footer ? { text: cfg.embed.footer } : undefined,
+});
+
+// ----- making a ticket -----
+const opening = new Set(); // people whose ticket is being made right now
+const ticketInfo = (channel) => {
+  const found = /^Ticket \| .* \| (\S+) \| (\d+)$/.exec(channel?.topic || "");
+  return found && { key: found[1], userId: found[2] };
+};
+const ticketOpen = (channel, userId) => Boolean(channel.permissionOverwrites.cache.get(userId)?.allow.has("ViewChannel"));
+const isTicketStaff = (i) => isOwner(i) || i.member.permissions.has("ManageChannels")
+  || i.channel.permissionOverwrites.cache.some((o) => o.type === 0 && o.allow.has("SendMessages") && i.member.roles.cache.has(o.id));
+const nameFor = (user) => user.username.toLowerCase().replace(/[^\p{L}\p{N}_-]+/gu, "-").replace(/^-+|-+$/g, "") || user.id;
+
+// The category for this type. The bot makes it the first time, and makes another one when it is full (Discord allows 50 channels in one).
+let categoryQueue = Promise.resolve();
+function categoryFor(guild, key) {
+  const run = categoryQueue.catch(() => {}).then(async () => {
+    const type = typeOf(await ticketConfig(), key);
+    const room = (c) => c?.type === 4 && guild.channels.cache.filter((x) => x.parentId === c.id).size < 50;
+    const saved = await findChannel(guild, type.categoryId);
+    if (room(saved)) return saved;
+    const name = `${type.name} Tickets`;
+    const category = guild.channels.cache.find((c) => c.name === name && room(c)) || await guild.channels.create({
+      name, type: 4,
+      permissionOverwrites: [{ id: guild.id, type: 0, deny: ["ViewChannel"] }, { id: guild.client.user.id, type: 1, allow: ["ViewChannel"] }],
+    });
+    await changeTickets((c) => { const t = typeOf(c, key); if (t) t.categoryId = category.id; }).catch((e) => console.error(explain(e.message))); // the ticket still works, it finds the category by name next time
+    return category;
+  });
+  categoryQueue = run;
+  return run;
+}
+
+async function openTicket(i, key) {
+  if (opening.has(i.user.id)) return "Your ticket is already being made.";
+  opening.add(i.user.id);
+  try {
+    const cfg = await ticketConfig(), type = typeOf(cfg, key), { guild, user } = i;
+    if (!type?.on) return "That ticket type is not open right now.";
+    const old = guild.channels.cache.find((c) => {
+      const info = ticketInfo(c);
+      return info?.userId === user.id && info.key === key && ticketOpen(c, user.id);
+    });
+    if (old) return `You already have a ${type.name} ticket: <#${old.id}>`;
+    if (tooMany(`ticket:${user.id}`)) return "You made a lot of tickets. Wait 10 minutes and try again.";
+
+    const problem = await ticketProblem(guild);
+    if (problem) throw new Error(problem);
+    const category = await categoryFor(guild, key);
+    const roles = realRoles(guild, [...cfg.roles, ...type.roles]);
+    const channel = await guild.channels.create({
+      name: `ticket-${nameFor(user)}`.slice(0, 100), type: 0, parent: category.id,
+      topic: `Ticket | ${type.name} | ${key} | ${user.id}`,
+      permissionOverwrites: [
+        { id: guild.id, type: 0, deny: ["ViewChannel"] },
+        { id: guild.client.user.id, type: 1, allow: TICKET_RIGHTS },
+        { id: user.id, type: 1, allow: TICKET_RIGHTS },
+        ...roles.map((id) => ({ id, type: 0, allow: TICKET_RIGHTS })),
+      ],
+    });
+    const ping = cfg.ping ? roles : [];
+    await channel.send({
+      content: [`<@${user.id}>`, ...ping.map((id) => `<@&${id}>`)].join(" ").slice(0, 2000),
+      allowedMentions: { users: [user.id], roles: ping.slice(0, 100) },
+      embeds: [ticketWelcome(cfg, type, user.id)],
+      components: [row(button("tk:close", "Close Ticket", 4))],
+    });
+    console.log(`Made a ${type.name} ticket for ${user.id}`);
+    return `Your ticket is ready: <#${channel.id}>`;
+  } finally {
+    opening.delete(i.user.id);
+  }
+}
+
+// Each of these returns what the person sees. Only they can see it.
+const ticketActions = {
+  async claim() {
+    const on = (await ticketConfig()).types.filter((t) => t.on);
+    if (!on.length) return "Tickets are closed right now.";
+    return {
+      content: "What is your ticket about?",
+      components: [row({ type: 3, custom_id: "tk:pick", placeholder: "Pick one", options: on.map((t) => ({ label: t.name, value: t.key, description: t.about || undefined })) })],
+    };
+  },
+  pick: (i) => openTicket(i, i.values[0]),
+
+  async close(i) {
+    const info = ticketInfo(i.channel);
+    if (!info) return "This is not a ticket channel.";
+    if (i.user.id !== info.userId && !isTicketStaff(i)) return "Only staff and the person who made this ticket can close it.";
+    if (!ticketOpen(i.channel, info.userId)) return "This ticket is already closed.";
+    return { content: "Close this ticket? Staff can still read it and open it again.", components: [row(button("tk:closeyes", "Yes, close it", 4))] };
+  },
+  async closeyes(i) {
+    const info = ticketInfo(i.channel);
+    if (!info || (i.user.id !== info.userId && !isTicketStaff(i))) return "You can't close this.";
+    if (!ticketOpen(i.channel, info.userId)) return "This ticket is already closed.";
+    await i.channel.permissionOverwrites.edit(info.userId, { ViewChannel: false, SendMessages: false }, { type: 1 });
+    await i.channel.send({
+      allowedMentions: { parse: [] },
+      embeds: [{ title: "Ticket closed", description: `Closed by <@${i.user.id}>. <@${info.userId}> can't see it anymore.`, color: RED }],
+      components: [row(button("tk:reopen", "Open Again"), button("tk:delete", "Delete Ticket", 4))],
+    });
+    renameTicket(i.channel, "closed");
+    return "The ticket is closed.";
+  },
+  async reopen(i) {
+    const info = ticketInfo(i.channel);
+    if (!info || !isTicketStaff(i)) return "Only staff can do this.";
+    if (ticketOpen(i.channel, info.userId)) return "This ticket is already open.";
+    await i.channel.permissionOverwrites.edit(info.userId, Object.fromEntries(TICKET_RIGHTS.map((name) => [name, true])), { type: 1 });
+    await i.channel.send({ content: `<@${info.userId}> your ticket was opened again by <@${i.user.id}>.`, allowedMentions: { users: [info.userId] }, components: [row(button("tk:close", "Close Ticket", 4))] });
+    renameTicket(i.channel, "ticket");
+    return "The ticket is open again.";
+  },
+  async delete(i) {
+    if (!ticketInfo(i.channel) || !isTicketStaff(i)) return "Only staff can do this.";
+    return { content: "Delete this channel and every message in it? This can't be undone.", components: [row(button("tk:deleteyes", "Yes, delete it", 4))] };
+  },
+  async deleteyes(i) {
+    if (!ticketInfo(i.channel) || !isTicketStaff(i)) return "Only staff can do this.";
+    await i.channel.delete(`Ticket deleted by ${i.user.username}`);
+  },
+};
+
+// Discord only allows 2 renames every 10 minutes, so nothing waits for this.
+function renameTicket(channel, word) {
+  channel.setName(channel.name.replace(/^(ticket|closed)-/, `${word}-`)).catch((e) => console.warn("Could not rename the ticket:", e.message));
+}
+
+// ----- /config -----
+function homePage(cfg, guild, problem) {
+  const on = cfg.types.filter((t) => t.on), everywhere = realRoles(guild, cfg.roles);
+  const quiet = on.filter((t) => !realRoles(guild, [...cfg.roles, ...t.roles]).length);
+  const posted = cfg.messageId ? `Posted in <#${cfg.channelId}>. Press **Update message** to show your latest changes there.` : "Not posted yet. Press **Post message** and I make the category and the tickets channel.";
+  return {
+    embeds: [{
+      title: "Ticket setup", color: problem ? RED : cfg.embed.color,
+      description: "Only you can see this. Everything you pick is saved right away.",
+      fields: [
+        ...(problem ? [{ name: "Fix this first", value: problem }] : []),
+        { name: "Tickets message", value: posted },
+        { name: "Roles in every ticket", value: everywhere.map((id) => `<@&${id}>`).join(" ") || "None picked" },
+        { name: "Ticket types that are on", value: on.map((t) => `**${t.name}**${realRoles(guild, t.roles).length ? ` (+${realRoles(guild, t.roles).length} extra roles)` : ""}`).join("\n").slice(0, 1024) || "None" },
+        ...(quiet.length ? [{ name: "Nobody can answer these yet", value: `Pick roles for: ${quiet.map((t) => t.name).join(", ")}`.slice(0, 1024) }] : []),
+      ],
+    }],
+    components: [
+      row({ type: 6, custom_id: "tk:cfg:roles", placeholder: "Roles that can see and type in every ticket", min_values: 0, max_values: 10, default_values: everywhere.slice(0, 10).map((id) => ({ id, type: "role" })) }),
+      row({ type: 3, custom_id: "tk:cfg:types", placeholder: "Which ticket types are on", min_values: 0, max_values: cfg.types.length, options: cfg.types.map((t) => ({ label: t.name, value: t.key, default: t.on })) }),
+      row({ type: 3, custom_id: "tk:cfg:edit", placeholder: "Change one ticket type", options: cfg.types.map((t) => ({ label: t.name, value: t.key, description: t.on ? "On" : "Off" })) }),
+      row(button("tk:cfg:design", "Design the embed", 1), button("tk:cfg:add", "Add your own type"), button("tk:cfg:ping", `Ping roles: ${cfg.ping ? "on" : "off"}`), button("tk:cfg:post", cfg.messageId ? "Update message" : "Post message", 3)),
+    ],
+  };
+}
+
+function typePage(cfg, guild, type) {
+  const category = guild.channels.cache.get(type.categoryId), roles = realRoles(guild, type.roles);
+  return {
+    embeds: [
+      {
+        title: `${type.name} tickets`, color: cfg.embed.color,
+        description: `These are **${type.on ? "on" : "off"}**. The first menu is for roles that only get this type, on top of the roles that get every ticket. Changes count for new tickets.`,
+        fields: [{ name: "Category", value: category ? `<#${category.id}>` : `I make one called **${type.name} Tickets** at the first ticket, or pick your own below.` }],
+      },
+      { ...ticketWelcome(cfg, type, guild.client.user.id), author: { name: "Preview of the message in the ticket" } },
+    ],
+    components: [
+      row({ type: 6, custom_id: `tk:cfg:typeroles:${type.key}`, placeholder: `Roles that can type in ${type.name} tickets`.slice(0, 150), min_values: 0, max_values: 10, default_values: roles.slice(0, 10).map((id) => ({ id, type: "role" })) }),
+      row({ type: 8, custom_id: `tk:cfg:category:${type.key}`, channel_types: [4], placeholder: "Category the tickets go in", min_values: 0, max_values: 1, default_values: category ? [{ id: category.id, type: "channel" }] : [] }),
+      row(button(`tk:cfg:words:${type.key}`, "Edit words", 1), button(`tk:cfg:toggle:${type.key}`, type.on ? "Turn off" : "Turn on"), ...(type.own ? [button(`tk:cfg:remove:${type.key}`, "Delete this type", 4)] : []), button("tk:cfg:home", "Back")),
+    ],
+  };
+}
+
+const designPage = (cfg) => ({
+  embeds: [{ title: "Design the embed", color: cfg.embed.color, description: `This is what people see in the tickets channel. The button says **${cfg.embed.button}**. Go back and press **${cfg.messageId ? "Update" : "Post"} message** when you like it.` }, ticketPanel(cfg).embeds[0]],
+  components: [
+    row({ type: 3, custom_id: "tk:cfg:color", placeholder: "Colour", options: Object.entries(COLORS).map(([label, color]) => ({ label, value: String(color), default: color === cfg.embed.color })) }),
+    row(button("tk:cfg:embedwords", "Edit words", 1), button("tk:cfg:embedlook", "Pictures and own colour", 1), button("tk:cfg:reset", "Start over"), button("tk:cfg:home", "Back")),
+  ],
+});
+
+const typeForm = (id, title, type = {}) => ({
+  custom_id: id, title,
+  components: [
+    textBox("name", "Name", type.name, 40),
+    textBox("about", "Short line in the list", type.about, 90, false, false),
+    textBox("message", "Message in the ticket ({user} tags them)", type.message, 2000, true),
+  ],
+});
+
+// The buttons that open a form.
+const configForms = {
+  add: () => typeForm("tk:cfg:new", "Add your own ticket type"),
+  words: (cfg, key) => typeForm(`tk:cfg:savewords:${key}`, "Edit this ticket type", typeOf(cfg, key)),
+  embedwords: ({ embed }) => ({
+    custom_id: "tk:cfg:saveembed", title: "Words in the embed",
+    components: [textBox("title", "Title", embed.title, 200), textBox("description", "Text", embed.description, 2000, true), textBox("footer", "Small text at the bottom", embed.footer, 200, false, false), textBox("button", "Text on the button", embed.button, 80)],
+  }),
+  embedlook: ({ embed }) => ({
+    custom_id: "tk:cfg:savelook", title: "Pictures and colour",
+    components: [textBox("color", "Colour code, like #FF5FC8", `#${embed.color.toString(16).padStart(6, "0").toUpperCase()}`, 7), textBox("image", "Big picture link (https, can be empty)", embed.image, 1000, false, false), textBox("thumbnail", "Small corner picture link (can be empty)", embed.thumbnail, 1000, false, false)],
+  }),
+};
+
+// The other buttons, the menus and the filled in forms. Each one saves and says which page to show: a type, "design" or home.
+const configActions = {
+  home: () => ({}),
+  design: () => ({ page: "design" }),
+  edit: (i) => ({ page: i.values[0] }),
+  roles: async (i) => { await changeTickets((c) => { c.roles = i.values.filter((id) => id !== i.guild.id); }); return { note: i.values.includes(i.guild.id) ? "I left out @everyone, or the whole server could read the tickets." : "" }; },
+  types: async (i) => { await changeTickets((c) => c.types.forEach((t) => { t.on = i.values.includes(t.key); })); return {}; },
+  ping: async () => { await changeTickets((c) => { c.ping = !c.ping; }); return {}; },
+  post: postTicketPanel,
+
+  typeroles: async (i, key) => { await changeTickets((c) => { typeOf(c, key).roles = i.values.filter((id) => id !== i.guild.id); }); return { page: key, note: i.values.includes(i.guild.id) ? "I left out @everyone, or the whole server could read the tickets." : "" }; },
+  category: async (i, key) => { await changeTickets((c) => { typeOf(c, key).categoryId = i.values[0] || ""; }); return { page: key }; },
+  toggle: async (i, key) => { await changeTickets((c) => { const t = typeOf(c, key); t.on = !t.on; }); return { page: key }; },
+  remove: async (i, key) => { await changeTickets((c) => { c.types = c.types.filter((t) => t.key !== key || !t.own); }); return { note: "Deleted that type. Tickets that are already made stay." }; },
+  new: async (i) => {
+    const key = `own${Date.now().toString(36)}`;
+    if ((await ticketConfig()).types.length >= MAX_TYPES) return { note: `You can have ${MAX_TYPES} types at most.` };
+    await changeTickets((c) => c.types.push({ ...preset(key, ...typeWords(i)), own: true }));
+    return { page: key, note: "Added. Now pick the roles for it." };
+  },
+  savewords: async (i, key) => { await changeTickets((c) => { const [name, about, message] = typeWords(i); Object.assign(typeOf(c, key), { name, about, message }); }); return { page: key }; },
+
+  color: async (i) => { await changeTickets((c) => { c.embed.color = Number(i.values[0]); }); return { page: "design" }; },
+  reset: async () => { await changeTickets((c) => { c.embed = ticketDefaults().embed; }); return { page: "design" }; },
+  saveembed: async (i) => {
+    const [title, description, footer, label] = ["title", "description", "footer", "button"].map((id) => i.fields.getTextInputValue(id).trim());
+    if (!title || !description || !label) return { page: "design", note: "The title, text and button can't be empty. Nothing was changed." };
+    await changeTickets((c) => Object.assign(c.embed, { title, description, footer, button: label }));
+    return { page: "design" };
+  },
+  savelook: async (i) => {
+    const [color, image, thumbnail] = ["color", "image", "thumbnail"].map((id) => i.fields.getTextInputValue(id).trim());
+    if (!/^#?[0-9a-f]{6}$/i.test(color)) return { page: "design", note: "That colour does not look right. Use a code like `#FF5FC8`. Nothing was changed." };
+    if ([image, thumbnail].some((url) => url && !(URL.canParse(url) && url.startsWith("https://")))) return { page: "design", note: "Picture links must start with `https://`. Nothing was changed." };
+    await changeTickets((c) => Object.assign(c.embed, { color: parseInt(color.replace("#", ""), 16), image, thumbnail }));
+    return { page: "design" };
+  },
+};
+
+function typeWords(i) {
+  const [name, about, message] = ["name", "about", "message"].map((id) => i.fields.getTextInputValue(id).trim());
+  return [name || "Ticket", about, message || "Hi {user}, tell us what you need help with."];
+}
+
+// Makes the category and the tickets channel if they are not there, then posts the message or updates the one that is there.
+async function postTicketPanel(i) {
+  const cfg = await ticketConfig(), { guild } = i;
+  const problem = await ticketProblem(guild);
+  if (problem) return {}; // the page shows it
+  if (!cfg.types.some((t) => t.on)) return { note: "Turn on at least one ticket type first." };
+
+  let channel = await findChannel(guild, cfg.channelId);
+  if (!channel) {
+    const me = await guild.members.fetchMe();
+    const category = guild.channels.cache.find((c) => c.type === 4 && c.name === "Tickets") || await guild.channels.create({ name: "Tickets", type: 4 });
+    channel = await guild.channels.create({
+      name: "tickets", type: 0, parent: category.id, topic: "Press the button to make a ticket",
+      permissionOverwrites: [
+        { id: guild.id, type: 0, deny: ["SendMessages", "AddReactions", "CreatePublicThreads", "CreatePrivateThreads"].filter((name) => me.permissions.has(name)) },
+        { id: guild.client.user.id, type: 1, allow: TICKET_RIGHTS },
+      ],
+    });
+    await changeTickets((c) => { c.channelId = channel.id; c.messageId = ""; }); // saved first, so trying again does not make a second channel
+  }
+  const old = cfg.messageId && channel.id === cfg.channelId && await channel.messages.fetch({ message: cfg.messageId, force: true }).catch((e) => {
+    if (e.code === 10008) return null; // the message was deleted
+    throw e;
+  });
+  const message = old ? await old.edit(ticketPanel(cfg)) : await channel.send(ticketPanel(cfg));
+  await changeTickets((c) => { c.channelId = channel.id; c.messageId = message.id; });
+  return { note: `${old ? "Updated" : "Posted"} in <#${channel.id}>.` };
+}
+
+async function showConfig(i, { page, note } = {}) {
+  const cfg = await ticketConfig(), type = page && typeOf(cfg, page);
+  const view = page === "design" ? designPage(cfg) : type ? typePage(cfg, i.guild, type) : homePage(cfg, i.guild, await ticketProblem(i.guild));
+  await i.editReply({ content: note || "", allowedMentions: { parse: [] }, ...view });
+}
+
+async function onConfig(i, action, key) {
+  if (!isOwner(i)) return await i.reply({ content: "Only the owner can use this.", flags: 64 });
+  if (configForms[action]) {
+    const cfg = await ticketConfig();
+    if (key && !typeOf(cfg, key)) return await i.reply({ content: "That type was deleted. Use /config again.", flags: 64 });
+    return await i.showModal(configForms[action](cfg, key));
+  }
+  await (action ? i.deferUpdate() : i.deferReply({ flags: 64 }));
+  if (!action) return await showConfig(i);
+  if (key && !typeOf(await ticketConfig(), key)) return await showConfig(i, { note: "That type was deleted." });
+  await showConfig(i, await configActions[action]?.(i, key));
+}
+
+async function onTicket(i) {
+  try {
+    const [, action, sub, key] = (i.customId || "tk:cfg").split(":");
+    if (action === "cfg") return await onConfig(i, sub, key);
+    if (!ticketActions[action]) return;
+    const followUp = ["pick", "closeyes", "deleteyes"].includes(action); // these are on a message only they can see, so it changes that one
+    await (followUp ? i.deferUpdate() : i.deferReply({ flags: 64 }));
+    const answer = await ticketActions[action](i);
+    if (answer) await i.editReply(typeof answer === "string" ? { content: answer, components: [] } : answer);
+  } catch (e) {
+    console.error("Ticket problem:", explainTicket(e));
+    const content = isOwner(i) ? `Something went wrong. **Why (only you see this):** ${explainTicket(e)}` : "Something went wrong. Please try again in a minute, or tell staff.";
+    await (i.deferred || i.replied ? i.followUp({ content, flags: 64 }) : i.reply({ content, flags: 64 })).catch(() => {});
+  }
+}
+
 // ---------- the bot ----------
 function checkVariables() {
   const missing = ["DISCORD_TOKEN", "GUILD_ID", "ROBLOX_API_KEY", "LINK_LOG_WEBHOOK_URL"].filter((name) => !env(name));
@@ -476,6 +905,7 @@ async function submitCode(i) {
 }
 
 async function onInteraction(i) {
+  if (i.customId?.startsWith("tk:") || (i.isChatInputCommand() && i.commandName === "config")) return await onTicket(i);
   try {
     if (i.isButton() && i.customId === BUTTON) return await i.showModal(form());
   } catch (e) {
@@ -519,16 +949,22 @@ async function start() {
         .setDefaultMemberPermissions(0); // hides it from everyone who is not an admin
       const guild = await client.guilds.fetch(env("GUILD_ID"));
       await guild.commands.create(command);
+      await guild.commands.create(new SlashCommandBuilder()
+        .setName("config")
+        .setDescription("Owner only: set up the tickets")
+        .setContexts(InteractionContextType.Guild)
+        .setDefaultMemberPermissions(0));
       for (const old of (await guild.commands.fetch()).values()) { // commands this bot used to have
         if (["link", "instruct"].includes(old.name) && old.applicationId === client.user.id) await old.delete();
       }
-      console.log(`${client.user.tag} is online and /verify is ready in ${guild.name}`);
+      console.log(`${client.user.tag} is online and /verify and /config are ready in ${guild.name}`);
+      ticketConfig().catch((e) => console.error("Could not read the ticket settings:", explain(e.message)));
       giveMissingRoles(guild);
       setInterval(() => giveMissingRoles(guild), 60 * 60 * 1000); // also catches people who left and came back
       checkUnlinks(guild); // also anyone who unlinked while the bot was off
       setInterval(() => checkUnlinks(guild), UNLINK_EVERY);
     } catch (e) {
-      console.error("Could not add /verify. Is the bot in your server, and is GUILD_ID right?", e.message);
+      console.error("Could not add the commands. Is the bot in your server, and is GUILD_ID right?", e.message);
       process.exit(1);
     }
   });
@@ -541,5 +977,5 @@ async function start() {
   await client.login(env("DISCORD_TOKEN"));
 }
 
-module.exports = { checkUnlinks, giveMissingRoles, onInteraction, checkRobloxKey, panel, form, useCode, tooMany, logLink, checkVariables };
+module.exports = { ticketConfig, changeTickets, checkUnlinks, giveMissingRoles, onInteraction, checkRobloxKey, panel, form, useCode, tooMany, logLink, checkVariables };
 if (require.main === module) start().catch((e) => { console.error("The bot could not start:", e.message); process.exit(1); });
