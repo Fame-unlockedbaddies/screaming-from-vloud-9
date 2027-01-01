@@ -2,6 +2,7 @@
 // The owner uses /verify once. It posts a message with a Verify button in the verify channel. Players press it and type
 // the code from Link Account in the game. The bot writes their Discord onto that code, the game saves it in their data,
 // and the link is posted in your logs channel.
+// Players can also press Unlink Account in the game. The bot sees that, takes the role away and posts who unlinked in the logs channel.
 // Setup steps are in README.md. Secrets go in Render's Environment page (or .env on your own computer), never in here.
 const http = require("node:http");
 
@@ -13,11 +14,13 @@ const API = `https://apis.roblox.com/cloud/v2/universes/${UNIVERSE_ID}`;
 const VERIFY_CHANNEL_ID = env("VERIFY_CHANNEL_ID") || "1587436226376499311"; // where the message with the button goes
 const ROLE_ID = env("LINKED_ROLE_ID") || "1587453787616841748"; // everyone who is linked gets this role
 const LINKS_STORE = "DiscordLinks"; // the bot's own list of who is linked, one entry per Discord ID
+const UNLINK_STORE = "DiscordUnlinks", UNLINK_KEY = "Queue"; // the game leaves a note here when someone unlinks, same as in LinkAccountService
+const UNLINK_EVERY = 20 * 1000; // how often the bot looks for new notes, in milliseconds
 const GAME_LINK = "https://www.roblox.com/games/104711031343806";
 const BUTTON = "verify-button", FORM = "verify-form"; // changing these breaks buttons that are already posted
 const MAX_TRIES = 5; // codes one person can try...
 const TRY_WINDOW = 10 * 60 * 1000; // ...in this many milliseconds
-const PINK = 0xff5fc8;
+const PINK = 0xff5fc8, RED = 0xff4d4d;
 
 const WRONG = "That code is wrong or has run out. Open **Link Account** in the game to see your current code.";
 const USED = "That code has already been used. If it was yours, please make a ticket.";
@@ -49,6 +52,10 @@ async function useCode(typed, discord) {
   if (!value || !value.UserId) return { text: WRONG };
   if (value.Discord) {
     if (value.Discord.Id !== discord.id) return { text: USED };
+    // Someone who unlinked must not get the role back with their old code.
+    const justUsed = Date.now() / 1000 - (Number(value.ClaimedAt) || 0) < 30 * 60;
+    const current = await linkOf(discord.id);
+    if (current ? current.RobloxId !== String(value.UserId) : !justUsed) return { text: "That code has already been used. Open **Link Account** in the game to see your current code." };
     return { text: "You are already linked with this code. Go back in the game to see it.", already: { robloxId: String(value.UserId), robloxName: String(value.UserName) } };
   }
   if (Date.now() / 1000 > value.Expires) return { text: "That code has run out. Open **Link Account** in the game to get a new one." };
@@ -90,11 +97,20 @@ async function useCode(typed, discord) {
 }
 
 // ---------- the role for linked people ----------
+// Who this Discord is linked to now, or nothing if it is not linked.
+async function linkOf(discordId) {
+  const r = await web(`${API}/data-stores/${LINKS_STORE}/entries/${discordId}`, { headers: robloxHeaders() });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`Reading who is linked failed: ${r.status} ${await r.text()}`);
+  const value = (await r.json()).value;
+  return value?.RobloxId ? value : null;
+}
+
 async function rememberLink(discordId, linked) {
   const r = await web(`${API}/data-stores/${LINKS_STORE}/entries/${discordId}?allowMissing=true`, {
     method: "PATCH",
     headers: robloxHeaders(),
-    body: JSON.stringify({ value: { RobloxId: linked.robloxId, RobloxName: linked.robloxName }, users: linked.robloxId ? [`users/${linked.robloxId}`] : [] }),
+    body: JSON.stringify({ value: { RobloxId: linked.robloxId, RobloxName: linked.robloxName, SavedAt: Math.floor(Date.now() / 1000) }, users: linked.robloxId ? [`users/${linked.robloxId}`] : [] }),
   });
   if (!r.ok) throw new Error(`Saving to the list of linked people failed: ${r.status} ${await r.text()}`);
 }
@@ -123,13 +139,25 @@ async function roleProblem(guild) {
 }
 
 // true if they got it now, false if they already had it or are not in the server
-async function giveRole(guild, discordId) {
+async function giveRole(guild, discordId, checkFirst = false) {
   const member = await guild.members.fetch({ user: discordId, force: true }).catch((e) => {
     if (e.code === 10007 || e.code === 10013) return null; // not in the server
     throw e;
   });
   if (!member || member.roles.cache.has(ROLE_ID)) return false;
+  if (checkFirst && !(await linkOf(discordId))) return false; // they unlinked
   await member.roles.add(ROLE_ID, "Linked their Roblox account");
+  return true;
+}
+
+// true if they had it and it is gone now
+async function takeRole(guild, discordId) {
+  const member = await guild.members.fetch({ user: discordId, force: true }).catch((e) => {
+    if (e.code === 10007 || e.code === 10013) return null; // not in the server
+    throw e;
+  });
+  if (!member || !member.roles.cache.has(ROLE_ID)) return false;
+  await member.roles.remove(ROLE_ID, "Unlinked their Roblox account");
   return true;
 }
 
@@ -163,7 +191,7 @@ async function giveMissingRoles(guild) {
     for (const id of known) {
       if (!/^\d+$/.test(id)) continue;
       try {
-        if (await giveRole(guild, id)) given++;
+        if (await giveRole(guild, id, true)) given++;
       } catch (e) {
         console.error(`Could not give ${id} the role:`, e.message);
       }
@@ -211,17 +239,20 @@ async function headshot(robloxId) {
 }
 
 // Never put the code itself in here.
-async function logLink(linked, discord) {
+const logLink = (linked, discord) => postLog("Account linked", PINK, linked, discord);
+
+async function postLog(title, color, linked, discord, more = []) {
   const picture = await headshot(linked.robloxId);
   const body = JSON.stringify({
     username: "Account Links",
     allowed_mentions: { parse: [] }, // shows who it is without pinging them
     embeds: [{
-      title: "Account linked",
-      color: PINK,
+      title,
+      color,
       fields: [
         { name: "Roblox", value: `[Open profile](https://www.roblox.com/users/${linked.robloxId}/profile)\n\`${linked.robloxName}\`\nID: \`${linked.robloxId}\``, inline: true },
         { name: "Discord", value: `<@${discord.id}>\n\`${discord.username}\`\nID: \`${discord.id}\``, inline: true },
+        ...more,
       ],
       thumbnail: picture ? { url: picture } : undefined,
       footer: { text: "Unlocked Baddies" },
@@ -236,6 +267,89 @@ async function logLink(linked, discord) {
     await new Promise((done) => setTimeout(done, Math.min(wait, 30) * 1000));
   }
   throw new Error("The log webhook did not work after 3 tries");
+}
+
+// ---------- people who unlinked in the game ----------
+const unlinkEntry = () => `${API}/data-stores/${UNLINK_STORE}/entries/${UNLINK_KEY}`;
+const roleResults = new Map(); // what happened to the role, kept in case the log has to be tried again
+const finished = new Set(); // notes that are completely done
+let checkingUnlinks = false, unlinksPausedUntil = 0;
+
+async function readUnlinks() {
+  const r = await web(unlinkEntry(), { headers: robloxHeaders() });
+  if (r.status === 404) return { notes: [] }; // nobody has unlinked yet
+  if (!r.ok) throw new Error(`Reading who unlinked failed: ${r.status} ${await r.text()}`);
+  const entry = await r.json();
+  return { entry, notes: Array.isArray(entry.value) ? entry.value : [] };
+}
+
+async function handleUnlink(guild, note) {
+  const discordId = String(note.DiscordId), robloxId = String(note.UserId);
+  if (!/^\d{15,21}$/.test(discordId) || !/^\d+$/.test(robloxId)) return console.warn("Skipped an unlink that does not look right:", note.Id);
+
+  // If this Discord is linked again, or to another account, it keeps the role.
+  const current = await linkOf(discordId);
+  const unlinkedAt = Number(note.UnlinkedAt) || Math.floor(Date.now() / 1000);
+  const stale = current && current.RobloxId === robloxId && (Number(current.SavedAt) || 0) < unlinkedAt; // the game could not take it off the list
+  if (stale) await rememberLink(discordId, { robloxId: "", robloxName: "" });
+  let role = "Kept, this Discord is still linked to an account";
+  if (!current || stale) {
+    try {
+      role = (await takeRole(guild, discordId)) ? "Removed" : "They did not have it";
+    } catch (e) {
+      role = `Could not remove it. ${(await roleProblem(guild).catch(() => null)) || e.message}`;
+    }
+  }
+
+  if (role === "Removed") roleResults.set(note.Id, role);
+  role = roleResults.get(note.Id) || role;
+
+  const more = [{ name: "Unlinked", value: `<t:${unlinkedAt}:f>`, inline: true }, { name: "Linked role", value: role.slice(0, 1000), inline: true }];
+  if (Number(note.LinkedAt)) more.unshift({ name: "Was linked since", value: `<t:${Number(note.LinkedAt)}:f>`, inline: true });
+  await postLog("Account unlinked", RED, { robloxId, robloxName: String(note.UserName || "unknown") }, { id: discordId, username: String(note.DiscordName || "unknown") }, more);
+  console.log(`Unlinked Roblox ${robloxId} from Discord ${discordId}`);
+}
+
+// Takes the finished notes off the list. The etag makes Roblox refuse it if someone unlinked at the same moment, then it tries again.
+async function clearUnlinks() {
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    const { entry, notes } = await readUnlinks();
+    const left = notes.filter((note) => !finished.has(note?.Id));
+    if (!entry || left.length === notes.length) return;
+    const r = await web(unlinkEntry(), {
+      method: "PATCH",
+      headers: robloxHeaders(),
+      body: JSON.stringify({ etag: entry.etag, value: left, users: entry.users, attributes: entry.attributes }),
+    });
+    if (r.ok) return;
+    if (r.status !== 409 && r.status !== 412) throw new Error(`Saving who unlinked failed: ${r.status} ${await r.text()}`);
+    await pause(500 * attempt);
+  }
+}
+
+async function checkUnlinks(guild) {
+  if (checkingUnlinks || Date.now() < unlinksPausedUntil) return;
+  checkingUnlinks = true;
+  try {
+    const { notes } = await readUnlinks();
+    let problem;
+    for (const note of notes) {
+      if (!note?.Id || finished.has(note.Id)) continue;
+      try {
+        await handleUnlink(guild, note);
+        finished.add(note.Id);
+      } catch (e) {
+        problem = e; // it stays on the list and is tried again later
+      }
+    }
+    if (notes.some((note) => finished.has(note?.Id))) await clearUnlinks();
+    if (problem) throw problem;
+  } catch (e) {
+    unlinksPausedUntil = Date.now() + 2 * 60 * 1000;
+    console.error("Could not finish with who unlinked, trying again in 2 minutes:", explain(e.message));
+  } finally {
+    checkingUnlinks = false;
+  }
 }
 
 // ---------- the bot ----------
@@ -271,21 +385,25 @@ function panel() {
           value: [
             "• Shows staff this account is really yours",
             "• Helps staff if your data goes missing",
-            "• Once you link, nobody else can link to it",
+            "• While you are linked, nobody else can link to it",
             `• You get the <@&${ROLE_ID}> role in this server`,
           ].join("\n"),
         },
         {
           name: "How your data is used",
-          value: "We save your Discord ID and username, the Roblox account you linked it to, and the date you linked. Staff use this to check an account is yours. Linking does not change your items, cash or stats.",
+          value: "We save your Discord ID and username, the Roblox account you linked it to, and the date you linked. Staff use this to check an account is yours, and keep a record of when you linked and unlinked. Linking does not change your items, cash or stats.",
         },
         {
           name: "Keep your code private",
           value: "Never post your code in chat or give it to anyone, even if they say they are staff. It works once and runs out after 30 minutes. We will never ask for your password.",
         },
         {
+          name: "Want to unlink?",
+          value: "Open **Link Account** in the game and press **Unlink Account**. You lose the role, and you can link again with a new code.",
+        },
+        {
           name: "Need help?",
-          value: "If your code was used by someone else, or you want your link removed, please make a ticket.",
+          value: "If your code was used by someone else, please make a ticket.",
         },
       ],
       footer: { text: "Unlocked Baddies" },
@@ -407,6 +525,8 @@ async function start() {
       console.log(`${client.user.tag} is online and /verify is ready in ${guild.name}`);
       giveMissingRoles(guild);
       setInterval(() => giveMissingRoles(guild), 60 * 60 * 1000); // also catches people who left and came back
+      checkUnlinks(guild); // also anyone who unlinked while the bot was off
+      setInterval(() => checkUnlinks(guild), UNLINK_EVERY);
     } catch (e) {
       console.error("Could not add /verify. Is the bot in your server, and is GUILD_ID right?", e.message);
       process.exit(1);
@@ -421,5 +541,5 @@ async function start() {
   await client.login(env("DISCORD_TOKEN"));
 }
 
-module.exports = { giveMissingRoles, onInteraction, checkRobloxKey, panel, form, useCode, tooMany, logLink, checkVariables };
+module.exports = { checkUnlinks, giveMissingRoles, onInteraction, checkRobloxKey, panel, form, useCode, tooMany, logLink, checkVariables };
 if (require.main === module) start().catch((e) => { console.error("The bot could not start:", e.message); process.exit(1); });
